@@ -18,6 +18,21 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
 }
 
+/// Read-only HidD_GetInputReport on a device path (hidapi's Rust API lacks it on this backend).
+fn win_get_input_report(path: &std::ffi::CStr, buf: &mut [u8]) -> Option<usize> {
+    use windows::core::HSTRING;
+    use windows::Win32::Devices::HumanInterfaceDevice::HidD_GetInputReport;
+    use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE};
+    use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+    let p = HSTRING::from(path.to_string_lossy().as_ref());
+    unsafe {
+        let h = CreateFileW(&p, (GENERIC_READ | GENERIC_WRITE).0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None).ok()?;
+        let ok = HidD_GetInputReport(h, buf.as_mut_ptr() as *mut _, buf.len() as u32);
+        let _ = CloseHandle(h);
+        if ok { Some(buf.len()) } else { None }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let Some((vid, pid)) = args.get(1).and_then(|s| parse_vid_pid(s)) else {
@@ -61,6 +76,26 @@ fn main() {
             match dev.get_report_descriptor(&mut buf) {
                 Ok(n) => println!("[{tag}] descriptor len={n} {}", hex(&buf[..n])),
                 Err(e) => println!("[{tag}] descriptor error: {e}"),
+            }
+        }
+        return;
+    }
+
+    if args.iter().any(|a| a == "--input-reports") {
+        // Read-only: ask each vendor collection for its current input report (HidD_GetInputReport).
+        for d in infos.iter().filter(|d| d.usage_page() >= 0xFF00) {
+            let tag = format!("{:04X}:{:04X}", d.usage_page(), d.usage());
+            for id in 0u8..=0x10 {
+                for len in [19usize, 33, 32, 14, 65, 129] {
+                    let mut buf = vec![0u8; len];
+                    buf[0] = id;
+                    if let Some(n) = win_get_input_report(d.path(), &mut buf) {
+                        let r = &buf[..n];
+                        let dec = rapoo::decode(r).map(|x| format!(" rapoo={x:?}")).unwrap_or_default();
+                        println!("[{tag}] input id={id:02X} len={n} {}{dec}", hex(r));
+                        break;
+                    }
+                }
             }
         }
         return;
