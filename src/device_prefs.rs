@@ -147,6 +147,8 @@ pub(crate) fn load_checked(dir: &Path) -> (Prefs, bool) {
 fn parse_text(text: &str) -> (Prefs, bool) {
     let mut prefs = Prefs::default();
     let mut dirty = false;
+    // Editors such as Notepad may save a UTF-8 BOM; it must not invalidate the first line.
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
 
     for raw_line in text.lines() {
         let line = raw_line.trim_end_matches('\r');
@@ -306,6 +308,13 @@ mod tests {
         assert!(!reloaded.is_hidden(&DeviceId::new("hid:rapoo:24AE:1413")));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utf8_bom_does_not_break_first_line() {
+        let (prefs, _) = parse_text("\u{FEFF}v1\t1\tmouse\thid:rapoo:24AE:1413\tRapoo Gaming Device\n");
+        assert_eq!(prefs.known.len(), 1);
+        assert!(prefs.known[0].hidden);
     }
 
     #[test]

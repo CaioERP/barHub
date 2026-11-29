@@ -1,26 +1,42 @@
 # barHub
 
-App leve para a barra de tarefas do Windows 11. Mostra a bateria dos acessórios sem fio direto na barra (ícone + porcentagem). Com um clique, abre um painel com:
+App leve para a barra de tarefas do Windows 11. Ele mostra a bateria dos acessórios sem fio direto na barra, com ícone e porcentagem, ao lado da setinha `^`.
+
+Mais para frente, um clique nos números vai abrir um painel com:
 - botões rápidos (microfone, saída de áudio, Pomodoro, manter acordado, capturar tela),
 - detalhes das baterias,
 - a música tocando,
 - uso do sistema.
 
-Feito em **Rust**, nativo (Win32 + Direct2D), para rodar 24/7 gastando o mínimo de memória possível.
+Feito em **Rust**, nativo (Win32 + Direct2D), para rodar 24/7 gastando o mínimo. Medido no PC do dono: cerca de 5 a 6 MB de memória e uso de processador perto de zero.
+
+![barHub na barra](docs/img/m1-strip.png)
 
 ## Status
 
-Em fase de design. Ainda não há código.
+**Funcionando: baterias na barra (M1 e M1.5).**
+- Os números aparecem ao lado da `^`. Quando falta espaço, o app usa uma versão compacta e, em último caso, ícones na bandeja.
+- **Clique direito** nos números abre um menu com cada aparelho: desmarque para **ocultar da barra**. Embaixo fica o **Sair**. A escolha fica salva.
+- Se todos os aparelhos estiverem ocultos, sobra um ícone simples de bateria na bandeja, com o mesmo menu.
 
-- Documento de design: [docs/superpowers/specs/2026-11-28-barhub-design.md](docs/superpowers/specs/2026-11-28-barhub-design.md)
-- Mockups (quadro de ideias, privado): https://claude.ai/artifact/B4oAXL4ZEjFJ4NAgfoojv4
+Ainda vem pela frente: o painel (M2) e a configuração, os avisos de bateria baixa e iniciar com o Windows (M3).
 
-## Aparelhos suportados (alvo da v1)
+- Design: [docs/superpowers/specs/2026-11-28-barhub-design.md](docs/superpowers/specs/2026-11-28-barhub-design.md)
+- Notas medidas no hardware: [docs/hardware-notes.md](docs/hardware-notes.md)
 
-| Aparelho | Conexão | USB VID:PID |
+## Aparelhos suportados
+
+| O quê | Como é reconhecido | Testado em |
 |---|---|---|
-| Fone MCHOSE V9 PRO | receptor 2.4 GHz | 291D:385D |
-| Mouse Rapoo | receptor 2.4 GHz | 24AE:1413 |
+| Mouses e receptores **Rapoo** (2.4 GHz) | qualquer receptor VID `24AE` que tenha a coleção `FF00:0002` | Rapoo VT7 (24AE:1413) |
+| Fones **MCHOSE** (2.4 GHz) | qualquer receptor VID `291D` que tenha a coleção `FF90:0001` | MCHOSE V9 PRO (291D:385D) |
+| Qualquer aparelho **Bluetooth** cuja bateria o Windows já mostra | propriedade de bateria do próprio Windows | ainda não testado com aparelho real |
+
+Aparelhos de outras marcas com receptor próprio (Logitech, Razer...) ainda não são lidos. Para investigar um aparelho novo, use `cargo run --bin hidprobe -- <vid:pid>` ou `hidprobe --scan`.
+
+## Compilar
+
+Toolchain Rust `stable-x86_64-pc-windows-gnu` com o LLVM-MinGW no PATH. Depois: `cargo build --release`. O executável sai em `target\release\barhub.exe`.
 
 ## Inspiração
 
