@@ -45,6 +45,14 @@ use crate::taskbar::theme::{self, Theme};
 /// Posted by reader threads to wake the UI thread when new battery readings are queued.
 pub const WM_APP_READING: u32 = WM_APP + 1;
 
+/// Posted by a short-lived UIA worker thread with the measured `free_left` client X coordinate.
+///
+/// `wparam` carries the measurement generation counter; `lparam` carries the `i32` pixel value
+/// or `FREE_SPACE_NONE` (`i32::MIN`) when UIA could not measure.
+pub const WM_APP_FREE_SPACE: u32 = WM_APP + 4;
+
+const FREE_SPACE_NONE: isize = i32::MIN as isize;
+
 const MAIN_CLASS_NAME: PCWSTR = w!("barHubMain");
 const TIMER_RELAYOUT: usize = 1;
 const TIMER_TASKBAR_RETRY: usize = 2;
@@ -145,6 +153,92 @@ impl State {
     }
 }
 
+fn encode_free_space(val: Option<i32>) -> LPARAM {
+    match val {
+        Some(x) if x != i32::MIN => LPARAM(x as isize),
+        _ => LPARAM(FREE_SPACE_NONE),
+    }
+}
+
+fn decode_free_space(lparam: LPARAM) -> Option<i32> {
+    if lparam.0 == FREE_SPACE_NONE {
+        None
+    } else {
+        Some(lparam.0 as i32)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UiaCompletion {
+    accepted: bool,
+    rerun: bool,
+}
+
+/// Pure coordinator for asynchronous UIA free-space measurements.
+///
+/// Guarantees at most one background UIA measurement is in flight at any time,
+/// ignores stale results using a monotonic generation counter, and coalesces any
+/// triggers arriving mid-flight into a single follow-up measurement.
+#[derive(Default)]
+struct UiaTracker {
+    generation: usize,
+    in_flight: bool,
+    pending: bool,
+    cached_free_left: Option<i32>,
+}
+
+impl UiaTracker {
+    /// Drop cached geometry and invalidate any in-flight measurement (e.g. on `TaskbarCreated`).
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.cached_free_left = None;
+        self.pending = false;
+    }
+
+    /// Request a measurement. Returns `Some(generation)` to launch immediately,
+    /// or `None` if a measurement is already running (marking one follow-up rerun).
+    fn request(&mut self) -> Option<usize> {
+        if self.in_flight {
+            self.pending = true;
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight = true;
+        self.pending = false;
+        Some(self.generation)
+    }
+
+    /// Roll back `in_flight` if spawning the worker thread failed.
+    fn cancel_in_flight(&mut self) {
+        self.in_flight = false;
+    }
+
+    /// Record completion of a worker measurement for `generation`.
+    fn complete(&mut self, generation: usize, measured: Option<i32>) -> UiaCompletion {
+        self.in_flight = false;
+        let accepted = generation == self.generation;
+        if accepted {
+            self.cached_free_left = measured;
+        }
+        let rerun = self.pending;
+        self.pending = false;
+        UiaCompletion { accepted, rerun }
+    }
+
+    /// Return cached `free_left`, or the conservative `fallback_free_left` estimate until UIA reports.
+    fn effective_free_left(&self, taskbar: Rect, dpi: u32) -> i32 {
+        self.cached_free_left.unwrap_or_else(|| {
+            let client_tb = Rect {
+                left: 0,
+                top: 0,
+                right: taskbar.width(),
+                bottom: taskbar.height(),
+            };
+            geometry::fallback_free_left(client_tb, dpi)
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RenderedSnapshot {
     mode: StripMode,
@@ -162,7 +256,7 @@ struct AppRuntime {
     state_dir: PathBuf,
     strip: Option<StripWindow>,
     tray: FallbackTray,
-    cached_free_left: Option<i32>,
+    uia: UiaTracker,
     last_taskbar_hwnd: Option<HWND>,
     last_mode: Option<StripMode>,
     last_rendered: Option<RenderedSnapshot>,
@@ -183,7 +277,7 @@ impl AppRuntime {
             state_dir,
             strip: None,
             tray: FallbackTray::new(owner),
-            cached_free_left: None,
+            uia: UiaTracker::default(),
             last_taskbar_hwnd: None,
             last_mode: None,
             last_rendered: None,
@@ -203,9 +297,19 @@ impl AppRuntime {
 
     fn on_taskbar_created(&mut self) {
         self.drop_strip();
-        self.cached_free_left = None;
+        self.uia.invalidate();
         self.last_taskbar_hwnd = None;
         self.last_rendered = None;
+    }
+
+    fn on_free_space_measured(&mut self, generation: usize, measured: Option<i32>) {
+        let completion = self.uia.complete(generation, measured);
+        if completion.accepted {
+            log::debug!("UIA measurement completed: free_left={measured:?} (gen={generation})");
+            self.relayout(completion.rerun);
+        } else if completion.rerun {
+            self.relayout(true);
+        }
     }
 
     fn drop_strip(&mut self) {
@@ -244,9 +348,12 @@ impl AppRuntime {
             None => true,
         };
 
-        let mut need_uia = refresh_uia || self.cached_free_left.is_none() || taskbar_changed;
+        let mut need_uia = refresh_uia || taskbar_changed;
         if taskbar_changed || strip_dead {
             self.drop_strip();
+            if taskbar_changed {
+                self.uia.invalidate();
+            }
             self.last_taskbar_hwnd = Some(tb.taskbar_hwnd);
             self.last_rendered = None;
             need_uia = true;
@@ -269,31 +376,9 @@ impl AppRuntime {
             }
         }
 
-        let exclude_hwnd = self
-            .strip
-            .as_ref()
-            .map(|s| s.hwnd())
-            .unwrap_or_default();
-
-        if need_uia {
-            let measured = free_space::last_app_button_right(
-                tb.taskbar_hwnd,
-                tb.tray_left_screen(),
-                exclude_hwnd,
-            );
-            let free_left = measured.unwrap_or_else(|| {
-                let client_tb = Rect {
-                    left: 0,
-                    top: 0,
-                    right: tb.taskbar.width(),
-                    bottom: tb.taskbar.height(),
-                };
-                geometry::fallback_free_left(client_tb, tb.dpi)
-            });
-            self.cached_free_left = Some(free_left);
-        }
-
-        let free_left = self.cached_free_left.unwrap_or(0);
+        // Lay out immediately using cached `free_left` (or conservative fallback on first run)
+        // so the UI thread never blocks on UI Automation.
+        let free_left = self.uia.effective_free_left(tb.taskbar, tb.dpi);
         let items = self.state.items();
         let tooltip = self.state.combined_tooltip();
         let theme = theme::current_theme();
@@ -302,6 +387,46 @@ impl AppRuntime {
             self.apply_strip_or_fallback(&tb, free_left, items, tooltip, theme);
         } else {
             self.apply_fallback_only(&tb, items, tooltip, theme);
+        }
+
+        if need_uia {
+            let exclude_hwnd = self
+                .strip
+                .as_ref()
+                .map(|s| s.hwnd())
+                .unwrap_or_default();
+            self.spawn_uia_measurement(&tb, exclude_hwnd);
+        }
+    }
+
+    fn spawn_uia_measurement(&mut self, tb: &TaskbarInfo, exclude_hwnd: HWND) {
+        let Some(generation) = self.uia.request() else {
+            return;
+        };
+
+        let owner = SendHwnd::from_hwnd(self.owner);
+        let taskbar_raw = tb.taskbar_hwnd.0 as isize;
+        let exclude_raw = exclude_hwnd.0 as isize;
+        let tray_left_screen = tb.tray_left_screen();
+
+        let spawned = std::thread::Builder::new()
+            .name("uia-measure".into())
+            .spawn(move || {
+                let measured = catch_unwind(AssertUnwindSafe(|| {
+                    let tb_hwnd = HWND(taskbar_raw as *mut c_void);
+                    let ex_hwnd = HWND(exclude_raw as *mut c_void);
+                    free_space::last_app_button_right(tb_hwnd, tray_left_screen, ex_hwnd)
+                }))
+                .unwrap_or_else(|_| {
+                    log::error!("Panic caught inside UIA measurement worker");
+                    None
+                });
+                owner.post_free_space(generation, measured);
+            });
+
+        if let Err(e) = spawned {
+            self.uia.cancel_in_flight();
+            log::warn!("Failed to spawn UIA measurement thread: {e}");
         }
     }
 
@@ -403,7 +528,7 @@ impl AppRuntime {
     fn handle_taskbar_missing(&mut self) {
         self.drop_strip();
         self.tray.hide();
-        self.cached_free_left = None;
+        self.uia.invalidate();
         self.last_taskbar_hwnd = None;
         self.last_mode = None;
         self.last_rendered = None;
@@ -448,6 +573,21 @@ impl SendHwnd {
             // SAFETY: `PostMessageW` is thread-safe and ignores invalid handles safely.
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_APP_READING, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn post_free_space(self, generation: usize, measured: Option<i32>) {
+        let hwnd = HWND(self.0 as *mut c_void);
+        if !hwnd.is_invalid() {
+            // SAFETY: `PostMessageW` is thread-safe and ignores invalid handles safely.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_APP_FREE_SPACE,
+                    WPARAM(generation),
+                    encode_free_space(measured),
+                );
             }
         }
     }
@@ -756,8 +896,19 @@ fn handle_main_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> 
                     rt.relayout(false);
                 }
             } else {
-                // Re-entrant delivery while UIA or popup menu is active; retry shortly.
+                // Re-entrant delivery while popup menu is active; retry shortly.
                 schedule_relayout(hwnd, RELAYOUT_RETRY_BUSY_MS);
+            }
+            LRESULT(0)
+        }
+        WM_APP_FREE_SPACE => {
+            if let Ok(mut rt) = ctx.runtime.try_borrow_mut() {
+                rt.on_free_space_measured(wparam.0, decode_free_space(lparam));
+            } else {
+                // Re-post so `uia_in_flight` is always cleared once the re-entrant call finishes.
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_APP_FREE_SPACE, wparam, lparam);
+                }
             }
             LRESULT(0)
         }
@@ -998,5 +1149,51 @@ mod tests {
         assert_eq!(tray[0].2, "Fone · MCHOSE V9 PRO · 90% · descarregando");
         assert_eq!(tray[1].0.id, MOUSE);
         assert_eq!(tray[1].1.text, "—");
+    }
+
+    #[test]
+    fn free_space_lparam_roundtrips_values_and_none() {
+        assert_eq!(decode_free_space(encode_free_space(Some(0))), Some(0));
+        assert_eq!(decode_free_space(encode_free_space(Some(1203))), Some(1203));
+        assert_eq!(decode_free_space(encode_free_space(Some(-200))), Some(-200));
+        assert_eq!(decode_free_space(encode_free_space(None)), None);
+        assert_eq!(decode_free_space(encode_free_space(Some(i32::MIN))), None);
+    }
+
+    #[test]
+    fn uia_tracker_limits_to_one_in_flight_coalesces_and_ignores_stale() {
+        let tb = Rect { left: 0, top: 1032, right: 1920, bottom: 1080 };
+        let mut t = UiaTracker::default();
+
+        // Uses conservative fallback before any measurement arrives.
+        assert_eq!(t.effective_free_left(tb, 96), 1260);
+
+        // First request starts gen 1; concurrent requests coalesce into a single pending rerun.
+        let gen1 = t.request().expect("first request starts");
+        assert_eq!(t.request(), None);
+        assert_eq!(t.request(), None);
+
+        // Completing gen 1 updates cache and asks for one rerun.
+        let c1 = t.complete(gen1, Some(1203));
+        assert_eq!(c1, UiaCompletion { accepted: true, rerun: true });
+        assert_eq!(t.effective_free_left(tb, 96), 1203);
+
+        // Start gen 2, then invalidate (e.g. TaskbarCreated) while gen 2 is in flight.
+        let gen2 = t.request().expect("second request starts");
+        t.invalidate();
+        assert_eq!(t.effective_free_left(tb, 96), 1260);
+        // Trigger for new taskbar arrives while gen 2 is still running.
+        assert_eq!(t.request(), None);
+
+        // Stale gen 2 completion is ignored, but triggers rerun for the new taskbar.
+        let c2 = t.complete(gen2, Some(999));
+        assert_eq!(c2, UiaCompletion { accepted: false, rerun: true });
+        assert_eq!(t.effective_free_left(tb, 96), 1260);
+
+        // Rerun starts gen 4 and completes cleanly with no further rerun.
+        let gen3 = t.request().expect("rerun starts");
+        let c3 = t.complete(gen3, Some(1150));
+        assert_eq!(c3, UiaCompletion { accepted: true, rerun: false });
+        assert_eq!(t.effective_free_left(tb, 96), 1150);
     }
 }

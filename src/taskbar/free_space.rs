@@ -3,8 +3,7 @@
 use windows::Win32::Foundation::{HWND, POINT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
@@ -21,9 +20,10 @@ struct ComGuard {
 }
 
 impl ComGuard {
-    fn init_sta() -> Option<Self> {
+    /// Initialize COM as MTA (recommended for UI Automation client worker threads).
+    fn init_mta() -> Option<Self> {
         // SAFETY: Standard per-thread COM initialization.
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr == S_OK || hr == S_FALSE {
             Some(Self {
                 should_uninit: true,
@@ -95,7 +95,7 @@ pub fn last_app_button_right(
     }
 
     // Declare guard first so every COM interface created below is dropped before CoUninitialize.
-    let _com = ComGuard::init_sta()?;
+    let _com = ComGuard::init_mta()?;
 
     let exclude_rect = if exclude.0.is_null() {
         None
