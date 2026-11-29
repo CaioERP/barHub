@@ -1,18 +1,17 @@
-//! MCHOSE V9 PRO headset battery reader thread.
+//! MCHOSE family battery reader thread (polled).
 
 use std::time::{Duration, Instant, SystemTime};
 
-use hidapi::{HidApi, HidDevice};
+use hidapi::HidDevice;
 
-use crate::model::{BatteryReading, BatteryState, DeviceId, DeviceInfo, DeviceKind};
+use crate::model::{BatteryReading, BatteryState, DeviceInfo};
 use crate::protocol::mchose;
+use crate::readers::families::FoundDevice;
 use crate::readers::{hid_util, BatteryReader, ReaderCtx};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 const FAST_RETRY_DELAY: Duration = Duration::from_secs(2);
 const FAST_RETRY_MIN_INTERVAL: Duration = Duration::from_secs(10);
-const RESCAN_WAIT: Duration = Duration::from_secs(60);
-const ERROR_BACKOFF: Duration = Duration::from_secs(2);
 const REPLY_WAIT: Duration = Duration::from_millis(1000);
 const IDLE_READ_TIMEOUT_MS: i32 = 1000;
 const REPORT_BUF_LEN: usize = 64;
@@ -43,72 +42,46 @@ fn next_query_instant(
     }
 }
 
-/// Polling HID reader for the MCHOSE V9 PRO 2.4 GHz headset receiver.
-pub struct MchoseReader;
+/// Polling HID reader for a discovered MCHOSE family receiver.
+///
+/// Opens the discovered collection path once, emits `Seen`, polls with the M1
+/// cadence, and exits (after emitting `Disconnected`) when the device disappears.
+pub struct MchoseReader {
+    found: FoundDevice,
+}
+
+impl MchoseReader {
+    pub fn new(found: FoundDevice) -> Self {
+        Self { found }
+    }
+}
 
 impl BatteryReader for MchoseReader {
     fn info(&self) -> DeviceInfo {
-        DeviceInfo {
-            id: DeviceId::new("hid:mchose:291D:385D"),
-            kind: DeviceKind::Headset,
-            name: "Fone".to_string(),
-            model: "MCHOSE V9 PRO".to_string(),
-        }
+        self.found.info.clone()
     }
 
     fn run(self: Box<Self>, ctx: ReaderCtx) {
-        let info = self.info();
+        let info = self.found.info;
+        let path = self.found.path;
         let mut last_sent: Option<BatteryReading> = None;
-        let mut api: Option<HidApi> = None;
+        let mut seen_sent = false;
 
-        while !ctx.is_stopped() {
-            if api.is_none() {
-                let gen = ctx.rescan.generation();
-                match HidApi::new() {
-                    Ok(a) => api = Some(a),
-                    Err(e) => {
-                        log::warn!("MCHOSE: HidApi init failed: {e}");
-                        ctx.emit_disconnected(&info, &mut last_sent);
-                        ctx.wait_or_stop(gen, RESCAN_WAIT);
-                        continue;
-                    }
-                }
-            }
+        let Some(dev) = hid_util::open_path(&path) else {
+            log::warn!(
+                "MCHOSE: could not open {} at {}",
+                info.id.0,
+                path.to_string_lossy()
+            );
+            return;
+        };
 
-            let gen = ctx.rescan.generation();
-            let dev = match api.as_mut() {
-                Some(api_ref) => hid_util::open_collection(
-                    api_ref,
-                    mchose::VID,
-                    mchose::PID,
-                    mchose::USAGE_PAGE,
-                    mchose::USAGE,
-                ),
-                None => continue,
-            };
-
-            let Some(dev) = dev else {
-                log::debug!(
-                    "MCHOSE collection {:04X}:{:04X} ({:04X}:{:04X}) not present",
-                    mchose::VID,
-                    mchose::PID,
-                    mchose::USAGE_PAGE,
-                    mchose::USAGE
-                );
-                ctx.emit_disconnected(&info, &mut last_sent);
-                ctx.wait_or_stop(gen, RESCAN_WAIT);
-                continue;
-            };
-
-            log::info!("MCHOSE collection opened");
-            run_connected(&dev, &info, &ctx, &mut last_sent);
-            drop(dev);
-
-            if !ctx.is_stopped() {
-                let gen = ctx.rescan.generation();
-                ctx.wait_or_stop(gen, ERROR_BACKOFF);
-            }
+        log::info!("MCHOSE collection opened for {} ({})", info.id.0, info.name);
+        if ctx.emit_seen(&info) {
+            seen_sent = true;
         }
+
+        run_connected(&dev, &info, &ctx, &mut last_sent, &mut seen_sent);
     }
 }
 
@@ -117,6 +90,7 @@ fn run_connected(
     info: &DeviceInfo,
     ctx: &ReaderCtx,
     last_sent: &mut Option<BatteryReading>,
+    seen_sent: &mut bool,
 ) {
     let mut buf = [0u8; REPORT_BUF_LEN];
     let query = mchose::query_frame();
@@ -129,11 +103,13 @@ fn run_connected(
         }
 
         if let Err(e) = dev.write(&query) {
-            log::warn!("MCHOSE query write failed: {e}");
-            ctx.emit_disconnected(info, last_sent);
+            if !ctx.is_stopped() {
+                log::warn!("MCHOSE query write failed for {}: {e}", info.id.0);
+                ctx.emit_disconnected_reading(info, last_sent, seen_sent);
+            }
             return;
         }
-        log::debug!("MCHOSE query sent");
+        log::debug!("MCHOSE query sent for {}", info.id.0);
 
         let reply_deadline = Instant::now() + REPLY_WAIT;
         let mut outcome = QueryOutcome::SleepingOrTimeout;
@@ -157,7 +133,7 @@ fn run_connected(
                             state,
                             at: SystemTime::now(),
                         };
-                        ctx.emit(info, reading, last_sent);
+                        ctx.emit_reading(info, reading, last_sent, seen_sent);
                         outcome = if state == BatteryState::Sleeping {
                             QueryOutcome::SleepingOrTimeout
                         } else {
@@ -167,8 +143,10 @@ fn run_connected(
                     }
                 }
                 Err(e) => {
-                    log::warn!("MCHOSE read failed: {e}");
-                    ctx.emit_disconnected(info, last_sent);
+                    if !ctx.is_stopped() {
+                        log::warn!("MCHOSE read failed for {}: {e}", info.id.0);
+                        ctx.emit_disconnected_reading(info, last_sent, seen_sent);
+                    }
                     return;
                 }
             }
@@ -205,7 +183,7 @@ fn run_connected(
                             state,
                             at: SystemTime::now(),
                         };
-                        ctx.emit(info, reading, last_sent);
+                        ctx.emit_reading(info, reading, last_sent, seen_sent);
                         let idle_outcome = if state == BatteryState::Sleeping {
                             QueryOutcome::SleepingOrTimeout
                         } else {
@@ -218,8 +196,10 @@ fn run_connected(
                     }
                 }
                 Err(e) => {
-                    log::warn!("MCHOSE idle read failed: {e}");
-                    ctx.emit_disconnected(info, last_sent);
+                    if !ctx.is_stopped() {
+                        log::warn!("MCHOSE idle read failed for {}: {e}", info.id.0);
+                        ctx.emit_disconnected_reading(info, last_sent, seen_sent);
+                    }
                     return;
                 }
             }

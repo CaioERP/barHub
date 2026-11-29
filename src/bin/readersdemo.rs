@@ -11,7 +11,7 @@ use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use barhub::model::{BatteryReading, DeviceInfo};
-use barhub::readers::{all_devices, spawn_all, ReaderCtx, ReaderMsg, RescanSignal};
+use barhub::readers::{spawn_all, ReaderCtx, ReaderMsg, RescanSignal};
 
 static START: OnceLock<Instant> = OnceLock::new();
 
@@ -95,23 +95,15 @@ fn main() {
         log::set_max_level(level);
     }
 
-    let devices = all_devices();
-    println!(
-        "readersdemo: listening for {seconds}s across {} device(s): {}",
-        devices.len(),
-        devices
-            .iter()
-            .map(|d| format!("{} ({})", d.id.0, d.model))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
+    println!("readersdemo: discovering and listening for {seconds}s...");
 
     let (tx, rx) = mpsc::channel();
+    let rescan = RescanSignal::new();
     let stop = Arc::new(AtomicBool::new(false));
     let ctx = ReaderCtx {
         tx,
         notify: Arc::new(|| {}),
-        rescan: RescanSignal::new(),
+        rescan: rescan.clone(),
         stop: Arc::clone(&stop),
     };
 
@@ -142,6 +134,7 @@ fn main() {
     );
     let join_start = Instant::now();
     stop.store(true, Ordering::Relaxed);
+    rescan.notify();
 
     let thread_count = handles.len();
     for handle in handles {
