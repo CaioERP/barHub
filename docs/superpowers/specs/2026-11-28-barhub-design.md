@@ -227,3 +227,36 @@ Riscos:
 - uma atualização do Windows quebrar o encaixe (por isso o modo reserva),
 - a `IPolicyConfig` ser instável entre versões,
 - a meta de memória com Direct2D e WinRT carregados (medir cedo).
+
+## 9. Vários aparelhos (etapa M1.5, aprovada em 2026-11-28)
+
+**Por quê:** o dono vai mandar o barHub para amigos que têm outros mouses e fones. Nas palavras dele: "faça a solução que cobre a maioria das situações mas não precisa ser 100%, funcionando os meus já está ok".
+
+**O que entra:**
+1. **Bluetooth de qualquer marca.**
+   - O barHub lê a porcentagem que o próprio Windows já conhece, a mesma das Configurações: a propriedade `DEVPKEY_Bluetooth_Battery` dos aparelhos BTHENUM/BTHLE.
+   - Ele não fala diretamente com o aparelho e consulta essa propriedade a cada 60 s.
+2. **Famílias reconhecidas pelo formato, não pelo modelo.**
+   - **Rapoo:** qualquer receptor VID `24AE` que tenha a coleção `FF00:0002`, lido passivamente com o relatório 07.
+   - **MCHOSE:** qualquer receptor VID `291D` que tenha a coleção `FF90:0001`, com consulta e resposta `55 65`.
+   - Um PID novo da mesma família funciona sem mudar o código.
+3. **A barra mostra todos os aparelhos conhecidos, quantos forem.**
+   - O nome vem do próprio aparelho: a "product string" do HID ou o nome amigável do Bluetooth.
+   - O tipo é deduzido:
+     - Coleção de mouse (`0001:0002`) → mouse.
+     - Telefonia (`000B`) ou família MCHOSE → fone.
+     - Só teclado (`0001:0006`) → teclado.
+     - Qualquer outra coisa → "outro", com um ícone genérico de bateria.
+   - A ordem é: fones, mouses, teclados, outros, e depois pelo nome.
+   - Um aparelho já visto que desliga continua aparecendo como "—" apagado, como hoje.
+4. **Ocultar itens da barra.**
+   - O clique direito nos números (ou num ícone de reserva) abre um menu com cada aparelho conhecido e uma marca "mostrar na barra". Embaixo vem o "Sair".
+   - A escolha vale na hora e fica salva em `%LOCALAPPDATA%\barHub`, junto com a lista de aparelhos conhecidos.
+   - Um aparelho oculto continua sendo lido, e no M2 ele aparece no painel.
+
+**Fora (por ora):**
+- Logitech (HID++), Razer, controles e um modo diagnóstico para amigos.
+- Se um amigo precisar de algum deles, entra depois com o `hidprobe`.
+- Aparelho com receptor de marca não reconhecida simplesmente não aparece.
+
+**Medido no PC do dono:** nenhum dos aparelhos 2.4 GHz declara o uso padrão de bateria do HID (Rapoo, MCHOSE, Akko, 8BitDo). Por isso não vale a pena implementar a leitura genérica de HID.
