@@ -98,4 +98,12 @@ mod tests {
         v.resize(64, 0);
         assert_eq!(decode(&v), Some((Some(40), Discharging)));
     }
+
+    #[test]
+    fn real_frame_90_discharging() {
+        // Captured 2026-11-28 from the owner's V9 PRO receiver (FF90:0001, 64-byte reply ~23 ms after the query).
+        let mut f = [0u8; 64];
+        f[..4].copy_from_slice(&[0x55, 0x65, 0x5A, 0x02]);
+        assert_eq!(decode(&f), Some((Some(90), Discharging)));
+    }
 }
