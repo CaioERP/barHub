@@ -21,6 +21,18 @@ pub fn device_glyph(kind: DeviceKind) -> &'static str {
     }
 }
 
+/// Return the pt-BR display word for a device's `BatteryState`.
+pub fn state_word(state: BatteryState) -> &'static str {
+    match state {
+        BatteryState::Discharging => "descarregando",
+        BatteryState::Charging => "carregando",
+        BatteryState::Full => "carregado",
+        BatteryState::Sleeping => "dormindo",
+        BatteryState::Disconnected => "desconectado",
+        BatteryState::Unknown => "desconhecido",
+    }
+}
+
 /// Visual emphasis for a battery item in the taskbar strip or fallback tray icon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
@@ -182,5 +194,15 @@ mod tests {
 
         assert_eq!(device_glyph(Headset), "\u{E7F6}");
         assert_eq!(device_glyph(Mouse), "\u{E962}");
+    }
+
+    #[test]
+    fn state_word_covers_all_battery_states() {
+        assert_eq!(state_word(Discharging), "descarregando");
+        assert_eq!(state_word(Charging), "carregando");
+        assert_eq!(state_word(Full), "carregado");
+        assert_eq!(state_word(Sleeping), "dormindo");
+        assert_eq!(state_word(Disconnected), "desconectado");
+        assert_eq!(state_word(Unknown), "desconhecido");
     }
 }

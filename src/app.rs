@@ -262,14 +262,7 @@ fn format_tooltip(info: &DeviceInfo, reading: Option<&BatteryReading>) -> String
         Some(p) => format!("{p}%"),
         None => "—".to_string(),
     };
-    let state_word = match reading.map(|r| r.state) {
-        Some(BatteryState::Discharging) => "descarregando",
-        Some(BatteryState::Charging) => "carregando",
-        Some(BatteryState::Full) => "carregado",
-        Some(BatteryState::Sleeping) => "dormindo",
-        Some(BatteryState::Disconnected) => "desconectado",
-        Some(BatteryState::Unknown) | None => "desconhecido",
-    };
+    let state_word = strip_text::state_word(reading.map_or(BatteryState::Unknown, |r| r.state));
     if info.model.is_empty() {
         format!("{} · {} · {}", info.name, percent, state_word)
     } else {
