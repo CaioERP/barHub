@@ -53,9 +53,7 @@ Leve, nativo, feito para ficar ligado o dia todo sem você perceber.
 
 > **O Windows mostrou "O Windows protegeu o computador"?** Isso acontece com programas novos sem assinatura digital paga. Clique em **Mais informações → Executar assim mesmo**. O código está todo aqui, aberto.
 
-**Para abrir junto com o Windows:**
-1. Aperte `Win + R`, digite `shell:startup` e dê Enter.
-2. Na pasta que abrir, crie um atalho para o `barhub.exe`.
+**Para abrir junto com o Windows:** clique direito nos números e marque **Iniciar com o Windows**. Se você mover o `barhub.exe` de pasta depois, marque de novo.
 
 **Comandos:**
 
@@ -64,6 +62,7 @@ Leve, nativo, feito para ficar ligado o dia todo sem você perceber.
 | Abrir o painel | Clique nos números da barra |
 | Fechar o painel | Clique fora, clique nos números de novo ou aperte `Esc` |
 | Esconder ou mostrar um aparelho | Clique direito nos números e marque ou desmarque |
+| Abrir junto com o Windows | Clique direito nos números → **Iniciar com o Windows** |
 | Fechar o barHub | Clique direito nos números → **Sair** |
 
 ## Perguntas frequentes
@@ -84,8 +83,8 @@ Em `%LOCALAPPDATA%\barHub`:
 - `barhub.log` é o registro do app, útil para relatar problemas.
 
 **Como desinstalar?**
-1. Feche pelo menu **Sair**.
-2. Apague o `barhub.exe` e o atalho da inicialização, se você criou um.
+1. Clique direito nos números, desmarque **Iniciar com o Windows** e clique em **Sair**.
+2. Apague o `barhub.exe`.
 3. Se quiser, apague a pasta `%LOCALAPPDATA%\barHub`.
 
 ## Para desenvolvedores

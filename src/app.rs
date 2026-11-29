@@ -88,6 +88,7 @@ const SYSTEM_SAMPLE_PERIOD: Duration = Duration::from_secs(1);
 const DEACTIVATE_REOPEN_GUARD: Duration = Duration::from_millis(300);
 const USER_TIMER_MAX_MS: u128 = 0x7FFF_FFFF;
 const CMD_EXIT: usize = 1001;
+const CMD_AUTOSTART: usize = 1002;
 const CMD_DEVICE_BASE: usize = 2000;
 
 // Shared window handles accessed by the WinEventHook callback on the UI thread.
@@ -1701,6 +1702,7 @@ fn plain_tray_tooltip(has_known_devices: bool) -> &'static str {
 enum MenuAction {
     None,
     Exit,
+    ToggleAutostart,
     ToggleDevice(DeviceId),
 }
 
@@ -1720,6 +1722,13 @@ fn handle_context_menu(ctx: &WindowContext, owner: HWND, x: i32, y: i32) {
     match show_context_menu(owner, x, y, &entries) {
         MenuAction::None => {}
         MenuAction::Exit => initiate_exit(ctx, owner),
+        MenuAction::ToggleAutostart => {
+            let enable = !crate::autostart::is_enabled();
+            match crate::autostart::set_enabled(enable) {
+                Ok(()) => log::info!("Start with Windows set to {enable}"),
+                Err(err) => log::warn!("Could not change start with Windows: {err}"),
+            }
+        }
         MenuAction::ToggleDevice(id) => {
             if let Ok(mut rt) = ctx.runtime.try_borrow_mut() {
                 rt.toggle_device_hidden(&id);
@@ -1757,6 +1766,13 @@ fn show_context_menu(
             return MenuAction::None;
         }
 
+        let autostart_flags =
+            MF_STRING | if crate::autostart::is_enabled() { MF_CHECKED } else { MF_UNCHECKED };
+        if AppendMenuW(menu, autostart_flags, CMD_AUTOSTART, w!("Iniciar com o Windows")).is_err() {
+            let _ = DestroyMenu(menu);
+            return MenuAction::None;
+        }
+
         if AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("Sair")).is_err() {
             let _ = DestroyMenu(menu);
             return MenuAction::None;
@@ -1779,6 +1795,8 @@ fn show_context_menu(
         let cmd = chosen.0 as usize;
         if cmd == CMD_EXIT {
             MenuAction::Exit
+        } else if cmd == CMD_AUTOSTART {
+            MenuAction::ToggleAutostart
         } else if cmd >= CMD_DEVICE_BASE {
             let idx = cmd - CMD_DEVICE_BASE;
             match entries.get(idx) {

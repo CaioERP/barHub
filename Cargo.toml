@@ -1,6 +1,6 @@
 [package]
 name = "barhub"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Lightweight Windows 11 taskbar app: wireless accessory batteries next to the tray, plus a quick-settings panel"
 license = "MIT"
