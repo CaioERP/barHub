@@ -14,7 +14,11 @@ O barHub é um app para Windows 11 que fica na barra de tarefas e mostra, de rel
 
 O porquê é pessoal: o dono quer **criar algo próprio e ter liberdade total para deixar do jeito dele**. Já existe um app parecido e bom, o BatteryHub (C++/Win32, GPL-3, https://git.krisgfx.com/krisgfx/Wireless-Device-Battery-Monitor). Ele serve de inspiração e de referência de protocolo, mas não é o produto. Usar o BatteryHub pronto não atende ao objetivo.
 
-Consequência para quem constrói: o código precisa ser **compreensível e editável pelo dono**. O visual deve ser ajustável sem recompilar (ver §6.7).
+Consequência para quem constrói: o dono personaliza o app pelo **arquivo de configuração**, sem recompilar (ver §6.7). **O código em si é mantido por agentes de IA** (Claude, com workers Gemini via orquestração do Orca), não pelo dono, que disse que não se importa com o código. Por isso o código deve ser legível para agentes:
+- módulos pequenos, cada um com uma responsabilidade,
+- nomes e comentários em inglês,
+- `unsafe` (COM/Win32) concentrado em camadas finas,
+- threads e canais em vez de um runtime assíncrono, a menos que surja necessidade.
 
 ## 2. Objetivos (versão 1)
 
@@ -47,11 +51,18 @@ Encontrados na máquina dele via `Get-PnpDevice` em 2026-11-28.
 - Barras de tarefas em monitores secundários. A v1 usa só a barra principal **[decisão do designer]**.
 
 **Anti-objetivos.** Seria um fracasso mesmo que "funcione":
-- Consumir memória ou CPU de forma perceptível. Meta: **≤ 15 MB de RAM parado** e CPU ≈ 0% com o painel fechado.
+- Consumir memória ou CPU de forma perceptível. **Meta (não é limite rígido) [decisão do designer]: ≤ 15 MB de memória privada (private bytes, não working set) parado**, e CPU ≈ 0% com o painel fechado. A meta deve ser medida cedo. Para cumpri-la:
+  - os recursos Direct2D do painel são criados ao abrir e liberados ao fechar,
+  - a inscrição em eventos de mídia e as partes WinRT só começam quando precisam.
+  
+  Um processo só. Separar o painel em outro processo só se a medição mostrar que é necessário.
 - Ficar checando coisas sem parar ou redesenhar sem necessidade.
 - **Sobrepor ou cobrir os ícones do Windows na barra.** Os ícones centrais, a bandeja e o botão de Widgets têm prioridade. Se não houver espaço, o barHub recua (§6.1).
 - Travar, deixar o Explorer instável ou "sumir" sem aviso depois de dias rodando.
 - Copiar código do BatteryHub, que é GPL-3. Os protocolos devem ser reimplementados a partir da descrição em §6.3, sem copiar o código.
+  - **Quem constrói pode ler** a documentação de protocolo do BatteryHub (`docs/*.md`) e capturas de bytes para tirar dúvidas, mas **não copia nem traduz linha a linha** o código-fonte dele **[decisão do designer]**.
+  - Cada decodificador de protocolo leva um comentário curto dizendo de onde veio a informação (documentação do BatteryHub, captura própria etc.).
+  - O repositório é privado. A licença do barHub fica para quando o dono decidir publicar.
 
 ## 4. Restrições
 
@@ -92,7 +103,12 @@ Encontrados na máquina dele via `Get-PnpDevice` em 2026-11-28.
   - ocultar automaticamente,
   - reinício do Explorer (mensagem `TaskbarCreated`).
 - **Não sobrepor:** se o espaço livre entre os ícones centrais e a bandeja for menor que a largura necessária, primeiro esconder os ícones de aparelho (só números). Se ainda faltar espaço, cair no modo reserva **[decisão do designer]**.
-- **Modo reserva:** se o encaixe falhar ou não houver espaço, usar um **ícone na bandeja por aparelho**, com a porcentagem desenhada dentro do ícone. Clicar nele abre o mesmo painel.
+- **Medir o espaço livre [decisão do designer]:** os botões de apps da barra do Windows 11 são XAML, sem janelas Win32. Por isso:
+  - Consultar a posição do último botão com UI Automation **só quando a barra muda** (eventos de layout, abrir ou fechar janelas de app). Nunca em loop.
+  - Se a UIA falhar, usar uma estimativa conservadora (largura da barra, menos a bandeja, menos a reserva central calculada pelo número de botões).
+  - A UIA é carregada só para essa consulta.
+- **Ambiente do dono:** dois monitores, 1920×1080 (principal, onde fica o barHub) e 1366×768, escala 100%. Alinhamento centralizado e Widgets no padrão (sem configuração personalizada no registro).
+- **Modo reserva:** se o encaixe falhar ou não houver espaço, usar um **ícone na bandeja por aparelho**, com a porcentagem desenhada dentro do ícone. Clicar nele abre o mesmo painel. O Windows 11 põe ícones novos escondidos no menu `^`, então na primeira vez que o modo reserva for ativado, mostrar uma notificação explicando como fixar os ícones. Isso é aceitável na v1 **[decisão do designer]**.
 - **Interação:**
   - clique esquerdo alterna o painel,
   - clique direito abre um menu mínimo: Abrir configuração, Iniciar com o Windows (liga/desliga), Sair,
@@ -128,7 +144,13 @@ Um processo, com:
   - byte 7: estado (0 inválido, 1 descarregando, 2 carregando),
   - **byte 8: porcentagem**.
 - Exemplo: `07 20 03 20 03 20 03 01 19 …` significa receptor, descarregando, 25%.
-- **Risco:** outras revisões de firmware da Rapoo usam relatórios diferentes. O receptor do dono tem várias coleções "definidas pelo fornecedor", o que é promissor, mas **a primeira tarefa da implementação é um teste descartável que confirme os bytes desse receptor** (ver §8).
+- **Risco:** outras revisões de firmware da Rapoo usam relatórios diferentes. O receptor do dono tem várias coleções "definidas pelo fornecedor", o que é promissor, mas os bytes desse receptor ainda precisam ser confirmados.
+- **Decisão do dono: testar na prática.** Durante a implementação, o agente testa direto no receptor conectado nesta máquina:
+  - listar as coleções HID,
+  - escutar os relatórios,
+  - comparar com o formato acima,
+  - investigar até funcionar (por exemplo, mexer e carregar o mouse para ver quais bytes mudam).
+- O fone **não espera** pelo mouse: os dois leitores são independentes. Enquanto o mouse não estiver resolvido, ele aparece como "—" (sem leitura) **[decisão do designer]**.
 
 ### 6.4 Estimativa de tempo restante [decisão do designer]
 
@@ -140,7 +162,7 @@ Um processo, com:
 
 - Uma janela popup sem borda, ancorada acima dos números na barra e alinhada à direita deles. Cantos arredondados de 8–12 px, fundo escuro ou claro conforme o tema do Windows, com Mica/Acrylic se for barato **[decisão do designer]**.
 - Fecha ao perder o foco, com Esc ou com um novo clique nos números.
-- Usável pelo teclado (Tab, Enter, Esc) e com nomes acessíveis (UI Automation) **[decisão do designer]**.
+- Usável pelo teclado (Tab, Enter, Esc) **[decisão do designer]**. O suporte completo a leitores de tela, com provedores de UI Automation para o painel desenhado à mão, fica **fora da v1** pelo custo (~15–20% do trabalho do painel). Os números da barra têm dica nativa e nome acessível.
 
 **Botões:**
 - **Microfone:** muta ou desmuta o dispositivo de captura padrão (`IAudioEndpointVolume::SetMute`). O estado reflete mudanças feitas fora do app.
@@ -190,9 +212,11 @@ Arquivo `%APPDATA%\barHub\config.toml`, criado com valores padrão na primeira e
 - O formato exato do arquivo de histórico de bateria.
 - A estratégia de testes: decodificação de protocolos e cálculo de estimativa com testes unitários sobre bytes capturados. A UI e o encaixe testados manualmente.
 
+**Como a implementação acontece:** o plano é executado com orquestração do Orca, com workers Gemini ajudando nas tarefas, pedido do dono. As tarefas devem ser recortadas para que possam ser feitas em paralelo onde der: leitores de bateria, serviços e UI são independentes atrás das interfaces de §6.2.
+
 ## 8. Ordem sugerida e riscos
 
-1. **Teste descartável de leitura:** confirmar que os dois receptores entregam a porcentagem com os bytes de §6.3. É o maior risco técnico, principalmente no Rapoo 1413.
+1. **Teste na prática da leitura:** confirmar, nos receptores reais desta máquina, que os dois entregam a porcentagem com os bytes de §6.3. É o maior risco técnico, principalmente no Rapoo 1413. Se o Rapoo for diferente, investigar ali mesmo (§6.3). O que for aprendido vira teste unitário com os bytes capturados.
 2. Encaixe na barra com números fixos, cobrindo posicionamento, DPI, tema e modo reserva.
 3. Ligar as leituras reais à barra.
 4. Painel: baterias, música, botões e sistema.
