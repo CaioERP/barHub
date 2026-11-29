@@ -4,7 +4,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use hidapi::{HidApi, HidDevice};
 
-use crate::model::{self, BatteryReading, BatteryState, DeviceInfo, HEADSET};
+use crate::model::{BatteryReading, BatteryState, DeviceId, DeviceInfo, DeviceKind};
 use crate::protocol::mchose;
 use crate::readers::{hid_util, BatteryReader, ReaderCtx};
 
@@ -48,10 +48,16 @@ pub struct MchoseReader;
 
 impl BatteryReader for MchoseReader {
     fn info(&self) -> DeviceInfo {
-        model::HEADSET_INFO
+        DeviceInfo {
+            id: DeviceId::new("hid:mchose:291D:385D"),
+            kind: DeviceKind::Headset,
+            name: "Fone".to_string(),
+            model: "MCHOSE V9 PRO".to_string(),
+        }
     }
 
     fn run(self: Box<Self>, ctx: ReaderCtx) {
+        let info = self.info();
         let mut last_sent: Option<BatteryReading> = None;
         let mut api: Option<HidApi> = None;
 
@@ -62,7 +68,7 @@ impl BatteryReader for MchoseReader {
                     Ok(a) => api = Some(a),
                     Err(e) => {
                         log::warn!("MCHOSE: HidApi init failed: {e}");
-                        ctx.emit_disconnected(HEADSET, &mut last_sent);
+                        ctx.emit_disconnected(&info, &mut last_sent);
                         ctx.wait_or_stop(gen, RESCAN_WAIT);
                         continue;
                     }
@@ -89,13 +95,13 @@ impl BatteryReader for MchoseReader {
                     mchose::USAGE_PAGE,
                     mchose::USAGE
                 );
-                ctx.emit_disconnected(HEADSET, &mut last_sent);
+                ctx.emit_disconnected(&info, &mut last_sent);
                 ctx.wait_or_stop(gen, RESCAN_WAIT);
                 continue;
             };
 
             log::info!("MCHOSE collection opened");
-            run_connected(&dev, &ctx, &mut last_sent);
+            run_connected(&dev, &info, &ctx, &mut last_sent);
             drop(dev);
 
             if !ctx.is_stopped() {
@@ -106,7 +112,12 @@ impl BatteryReader for MchoseReader {
     }
 }
 
-fn run_connected(dev: &HidDevice, ctx: &ReaderCtx, last_sent: &mut Option<BatteryReading>) {
+fn run_connected(
+    dev: &HidDevice,
+    info: &DeviceInfo,
+    ctx: &ReaderCtx,
+    last_sent: &mut Option<BatteryReading>,
+) {
     let mut buf = [0u8; REPORT_BUF_LEN];
     let query = mchose::query_frame();
     let mut last_fast_query: Option<Instant> = None;
@@ -119,7 +130,7 @@ fn run_connected(dev: &HidDevice, ctx: &ReaderCtx, last_sent: &mut Option<Batter
 
         if let Err(e) = dev.write(&query) {
             log::warn!("MCHOSE query write failed: {e}");
-            ctx.emit_disconnected(HEADSET, last_sent);
+            ctx.emit_disconnected(info, last_sent);
             return;
         }
         log::debug!("MCHOSE query sent");
@@ -141,12 +152,12 @@ fn run_connected(dev: &HidDevice, ctx: &ReaderCtx, last_sent: &mut Option<Batter
                     let len = n.min(buf.len());
                     if let Some((percent, state)) = mchose::decode(&buf[..len]) {
                         let reading = BatteryReading {
-                            device: HEADSET,
+                            device: info.id.clone(),
                             percent,
                             state,
                             at: SystemTime::now(),
                         };
-                        ctx.emit(last_sent, reading);
+                        ctx.emit(info, reading, last_sent);
                         outcome = if state == BatteryState::Sleeping {
                             QueryOutcome::SleepingOrTimeout
                         } else {
@@ -157,7 +168,7 @@ fn run_connected(dev: &HidDevice, ctx: &ReaderCtx, last_sent: &mut Option<Batter
                 }
                 Err(e) => {
                     log::warn!("MCHOSE read failed: {e}");
-                    ctx.emit_disconnected(HEADSET, last_sent);
+                    ctx.emit_disconnected(info, last_sent);
                     return;
                 }
             }
@@ -189,12 +200,12 @@ fn run_connected(dev: &HidDevice, ctx: &ReaderCtx, last_sent: &mut Option<Batter
                     let len = n.min(buf.len());
                     if let Some((percent, state)) = mchose::decode(&buf[..len]) {
                         let reading = BatteryReading {
-                            device: HEADSET,
+                            device: info.id.clone(),
                             percent,
                             state,
                             at: SystemTime::now(),
                         };
-                        ctx.emit(last_sent, reading);
+                        ctx.emit(info, reading, last_sent);
                         let idle_outcome = if state == BatteryState::Sleeping {
                             QueryOutcome::SleepingOrTimeout
                         } else {
@@ -208,7 +219,7 @@ fn run_connected(dev: &HidDevice, ctx: &ReaderCtx, last_sent: &mut Option<Batter
                 }
                 Err(e) => {
                     log::warn!("MCHOSE idle read failed: {e}");
-                    ctx.emit_disconnected(HEADSET, last_sent);
+                    ctx.emit_disconnected(info, last_sent);
                     return;
                 }
             }

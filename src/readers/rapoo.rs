@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use hidapi::HidApi;
 
-use crate::model::{self, BatteryReading, DeviceInfo, MOUSE};
+use crate::model::{BatteryReading, DeviceId, DeviceInfo, DeviceKind};
 use crate::protocol::rapoo;
 use crate::readers::{hid_util, BatteryReader, ReaderCtx};
 
@@ -22,10 +22,16 @@ pub struct RapooReader;
 
 impl BatteryReader for RapooReader {
     fn info(&self) -> DeviceInfo {
-        model::MOUSE_INFO
+        DeviceInfo {
+            id: DeviceId::new("hid:rapoo:24AE:1413"),
+            kind: DeviceKind::Mouse,
+            name: "Mouse".to_string(),
+            model: "Rapoo".to_string(),
+        }
     }
 
     fn run(self: Box<Self>, ctx: ReaderCtx) {
+        let info = self.info();
         let mut last_sent: Option<BatteryReading> = None;
         let mut api: Option<HidApi> = None;
 
@@ -36,7 +42,7 @@ impl BatteryReader for RapooReader {
                     Ok(a) => api = Some(a),
                     Err(e) => {
                         log::warn!("Rapoo: HidApi init failed: {e}");
-                        ctx.emit_disconnected(MOUSE, &mut last_sent);
+                        ctx.emit_disconnected(&info, &mut last_sent);
                         ctx.wait_or_stop(gen, RESCAN_WAIT);
                         continue;
                     }
@@ -63,7 +69,7 @@ impl BatteryReader for RapooReader {
                     rapoo::USAGE_PAGE,
                     rapoo::USAGE
                 );
-                ctx.emit_disconnected(MOUSE, &mut last_sent);
+                ctx.emit_disconnected(&info, &mut last_sent);
                 ctx.wait_or_stop(gen, RESCAN_WAIT);
                 continue;
             };
@@ -78,17 +84,17 @@ impl BatteryReader for RapooReader {
                         let len = n.min(buf.len());
                         if let Some((percent, state)) = rapoo::decode(&buf[..len]) {
                             let reading = BatteryReading {
-                                device: MOUSE,
+                                device: info.id.clone(),
                                 percent,
                                 state,
                                 at: SystemTime::now(),
                             };
-                            ctx.emit(&mut last_sent, reading);
+                            ctx.emit(&info, reading, &mut last_sent);
                         }
                     }
                     Err(e) => {
                         log::warn!("Rapoo read failed: {e}");
-                        ctx.emit_disconnected(MOUSE, &mut last_sent);
+                        ctx.emit_disconnected(&info, &mut last_sent);
                         break;
                     }
                 }

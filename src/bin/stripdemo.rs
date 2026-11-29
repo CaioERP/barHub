@@ -5,7 +5,7 @@
 
 use std::time::SystemTime;
 
-use barhub::model::{BatteryReading, BatteryState, DeviceKind, HEADSET, MOUSE};
+use barhub::model::{BatteryReading, BatteryState, DeviceId, DeviceKind};
 use barhub::strip_text::{strip_item, StripItem};
 use barhub::taskbar::geometry::{strip_rect, Rect};
 use barhub::taskbar::strip_window::{StripWindow, WM_APP_STRIP_CLICK};
@@ -87,18 +87,22 @@ fn reading(device: barhub::model::DeviceId, percent: Option<u8>, state: BatteryS
 }
 
 fn first_set() -> (Vec<StripItem>, &'static str) {
+    let headset = DeviceId::new("hid:mchose:291D:385D");
+    let mouse = DeviceId::new("hid:rapoo:24AE:1413");
     let items = vec![
-        strip_item(DeviceKind::Headset, Some(&reading(HEADSET, Some(30), BatteryState::Discharging))),
-        strip_item(DeviceKind::Mouse, Some(&reading(MOUSE, Some(93), BatteryState::Discharging))),
+        strip_item(DeviceKind::Headset, Some(&reading(headset, Some(30), BatteryState::Discharging))),
+        strip_item(DeviceKind::Mouse, Some(&reading(mouse, Some(93), BatteryState::Discharging))),
     ];
     let tip = "Fone · MCHOSE V9 PRO · 30% · descarregando\nMouse · Rapoo · 93% · descarregando";
     (items, tip)
 }
 
 fn second_set() -> (Vec<StripItem>, &'static str) {
+    let headset = DeviceId::new("hid:mchose:291D:385D");
+    let mouse = DeviceId::new("hid:rapoo:24AE:1413");
     let items = vec![
-        strip_item(DeviceKind::Headset, Some(&reading(HEADSET, Some(12), BatteryState::Discharging))),
-        strip_item(DeviceKind::Mouse, Some(&reading(MOUSE, None, BatteryState::Disconnected))),
+        strip_item(DeviceKind::Headset, Some(&reading(headset, Some(12), BatteryState::Discharging))),
+        strip_item(DeviceKind::Mouse, Some(&reading(mouse, None, BatteryState::Disconnected))),
     ];
     let tip = "Fone · MCHOSE V9 PRO · 12% · descarregando\nMouse · Rapoo · — · desconectado";
     (items, tip)

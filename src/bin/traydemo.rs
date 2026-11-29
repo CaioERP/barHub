@@ -8,9 +8,7 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use barhub::fallback_tray::{FallbackTray, WM_APP_TRAY};
-use barhub::model::{
-    BatteryReading, BatteryState, DeviceKind, HEADSET, HEADSET_INFO, MOUSE, MOUSE_INFO,
-};
+use barhub::model::{BatteryReading, BatteryState, DeviceId, DeviceInfo, DeviceKind};
 use barhub::strip_text::strip_item;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -138,14 +136,28 @@ fn main() -> windows::core::Result<()> {
     };
 
     let now = SystemTime::now();
+    let headset_id = DeviceId::new("hid:mchose:291D:385D");
+    let mouse_id = DeviceId::new("hid:rapoo:24AE:1413");
+    let headset_info = DeviceInfo {
+        id: headset_id.clone(),
+        kind: DeviceKind::Headset,
+        name: "Fone".to_string(),
+        model: "MCHOSE V9 PRO".to_string(),
+    };
+    let mouse_info = DeviceInfo {
+        id: mouse_id.clone(),
+        kind: DeviceKind::Mouse,
+        name: "Mouse".to_string(),
+        model: "Rapoo".to_string(),
+    };
     let headset_reading = BatteryReading {
-        device: HEADSET,
+        device: headset_id,
         percent: Some(30),
         state: BatteryState::Discharging,
         at: now,
     };
     let mouse_reading = BatteryReading {
-        device: MOUSE,
+        device: mouse_id,
         percent: Some(93),
         state: BatteryState::Discharging,
         at: now,
@@ -153,12 +165,12 @@ fn main() -> windows::core::Result<()> {
 
     let items = vec![
         (
-            HEADSET_INFO,
+            headset_info,
             strip_item(DeviceKind::Headset, Some(&headset_reading)),
             "Fone · MCHOSE V9 PRO · 30% · descarregando".to_string(),
         ),
         (
-            MOUSE_INFO,
+            mouse_info,
             strip_item(DeviceKind::Mouse, Some(&mouse_reading)),
             "Mouse · Rapoo · 93% · descarregando".to_string(),
         ),

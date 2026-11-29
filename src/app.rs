@@ -1,6 +1,7 @@
 //! Application state and Win32 UI-thread message loop.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -32,8 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::fallback_tray::{FallbackTray, WM_APP_TRAY};
 use crate::logging;
-use crate::model::{self, BatteryReading, BatteryState, DeviceInfo};
-use crate::readers::{self, ReaderCtx, RescanSignal};
+use crate::model::{self, BatteryReading, BatteryState, DeviceId, DeviceInfo};
+use crate::readers::{self, ReaderCtx, ReaderMsg, RescanSignal};
 use crate::single_instance;
 use crate::strip_text::{self, StripItem};
 use crate::taskbar::free_space;
@@ -65,19 +66,41 @@ const CMD_EXIT: usize = 1001;
 static OWNER_HWND: AtomicIsize = AtomicIsize::new(0);
 static STRIP_HWND: AtomicIsize = AtomicIsize::new(0);
 
-/// Pure UI-facing state tracking the latest merged battery reading for each device.
+/// Pure UI-facing state tracking known devices and their latest merged battery reading.
 pub struct State {
-    devices: Vec<DeviceInfo>,
-    readings: Vec<Option<BatteryReading>>,
+    devices: BTreeMap<DeviceId, (DeviceInfo, Option<BatteryReading>)>,
 }
 
 impl State {
-    /// Create initial state for `devices` in fixed display order, with no readings yet.
+    /// Create initial state populated with `devices` and no readings yet.
     pub fn new(devices: Vec<DeviceInfo>) -> Self {
-        let len = devices.len();
-        Self {
-            devices,
-            readings: vec![None; len],
+        let mut map = BTreeMap::new();
+        for info in devices {
+            map.insert(info.id.clone(), (info, None));
+        }
+        Self { devices: map }
+    }
+
+    /// Apply an incoming `ReaderMsg` (`Seen` or `Reading`).
+    ///
+    /// Returns `true` only when the visible strip items or tooltips changed.
+    pub fn apply_msg(&mut self, msg: ReaderMsg) -> bool {
+        match msg {
+            ReaderMsg::Seen(info) => match self.devices.get_mut(&info.id) {
+                Some(entry) => {
+                    if entry.0 != info {
+                        entry.0 = info;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => {
+                    self.devices.insert(info.id.clone(), (info, None));
+                    true
+                }
+            },
+            ReaderMsg::Reading(reading) => self.apply(reading),
         }
     }
 
@@ -85,71 +108,84 @@ impl State {
     ///
     /// Returns `true` only when the rendered `StripItem` or tooltip text changed.
     pub fn apply(&mut self, reading: BatteryReading) -> bool {
-        let Some(idx) = self.devices.iter().position(|d| d.id == reading.device) else {
+        let Some((info, slot)) = self.devices.get_mut(&reading.device) else {
             return false;
         };
 
-        let old_item = strip_text::strip_item(self.devices[idx].kind, self.readings[idx].as_ref());
-        let old_tip = self.tooltip_for(idx);
+        let old_item = strip_text::strip_item(info.kind, slot.as_ref());
+        let old_tip = format_tooltip(info, slot.as_ref());
 
-        let merged = model::merge(self.readings[idx].as_ref(), reading);
-        self.readings[idx] = Some(merged);
+        let merged = model::merge(slot.as_ref(), reading);
+        *slot = Some(merged);
 
-        let new_item = strip_text::strip_item(self.devices[idx].kind, self.readings[idx].as_ref());
-        let new_tip = self.tooltip_for(idx);
+        let new_item = strip_text::strip_item(info.kind, slot.as_ref());
+        let new_tip = format_tooltip(info, slot.as_ref());
 
         old_item != new_item || old_tip != new_tip
     }
 
-    /// Return display-ready strip items in fixed device order.
+    fn ordered_entries(&self) -> Vec<&(DeviceInfo, Option<BatteryReading>)> {
+        let mut entries: Vec<_> = self.devices.values().collect();
+        entries.sort_by(|(a, _), (b, _)| model::display_order(a, b));
+        entries
+    }
+
+    /// Return display-ready strip items in `model::display_order`.
     pub fn items(&self) -> Vec<StripItem> {
-        self.devices
-            .iter()
-            .zip(self.readings.iter())
+        self.ordered_entries()
+            .into_iter()
             .map(|(info, reading)| strip_text::strip_item(info.kind, reading.as_ref()))
             .collect()
     }
 
-    /// Format the Portuguese tooltip string for device index `i`.
+    /// Format the Portuguese tooltip string for display-ordered device index `i`.
     pub fn tooltip_for(&self, i: usize) -> String {
-        let Some(info) = self.devices.get(i) else {
+        let ordered = self.ordered_entries();
+        let Some((info, reading)) = ordered.get(i) else {
             return String::new();
         };
-        let reading = self.readings.get(i).and_then(|r| r.as_ref());
-        let percent = match reading.and_then(|r| r.percent) {
-            Some(p) => format!("{p}%"),
-            None => "—".to_string(),
-        };
-        let state_word = match reading.map(|r| r.state) {
-            Some(BatteryState::Discharging) => "descarregando",
-            Some(BatteryState::Charging) => "carregando",
-            Some(BatteryState::Full) => "carregado",
-            Some(BatteryState::Sleeping) => "dormindo",
-            Some(BatteryState::Disconnected) => "desconectado",
-            Some(BatteryState::Unknown) | None => "desconhecido",
-        };
-        format!("{} · {} · {} · {}", info.name, info.model, percent, state_word)
+        format_tooltip(info, reading.as_ref())
     }
 
     /// Multi-line tooltip combining all devices for the taskbar strip window.
     pub fn combined_tooltip(&self) -> String {
-        (0..self.devices.len())
-            .map(|i| self.tooltip_for(i))
+        self.ordered_entries()
+            .into_iter()
+            .map(|(info, reading)| format_tooltip(info, reading.as_ref()))
             .collect::<Vec<_>>()
             .join("\n")
     }
 
     /// Build the `(DeviceInfo, StripItem, tooltip)` list expected by `FallbackTray::show`.
     pub fn tray_items(&self) -> Vec<(DeviceInfo, StripItem, String)> {
-        self.devices
-            .iter()
-            .enumerate()
-            .map(|(i, &info)| {
-                let item = strip_text::strip_item(info.kind, self.readings[i].as_ref());
-                let tip = self.tooltip_for(i);
-                (info, item, tip)
+        self.ordered_entries()
+            .into_iter()
+            .map(|(info, reading)| {
+                let item = strip_text::strip_item(info.kind, reading.as_ref());
+                let tip = format_tooltip(info, reading.as_ref());
+                (info.clone(), item, tip)
             })
             .collect()
+    }
+}
+
+fn format_tooltip(info: &DeviceInfo, reading: Option<&BatteryReading>) -> String {
+    let percent = match reading.and_then(|r| r.percent) {
+        Some(p) => format!("{p}%"),
+        None => "—".to_string(),
+    };
+    let state_word = match reading.map(|r| r.state) {
+        Some(BatteryState::Discharging) => "descarregando",
+        Some(BatteryState::Charging) => "carregando",
+        Some(BatteryState::Full) => "carregado",
+        Some(BatteryState::Sleeping) => "dormindo",
+        Some(BatteryState::Disconnected) => "desconectado",
+        Some(BatteryState::Unknown) | None => "desconhecido",
+    };
+    if info.model.is_empty() {
+        format!("{} · {} · {}", info.name, percent, state_word)
+    } else {
+        format!("{} · {} · {} · {}", info.name, info.model, percent, state_word)
     }
 }
 
@@ -252,7 +288,7 @@ struct RenderedSnapshot {
 struct AppRuntime {
     owner: HWND,
     state: State,
-    rx: mpsc::Receiver<BatteryReading>,
+    rx: mpsc::Receiver<ReaderMsg>,
     state_dir: PathBuf,
     strip: Option<StripWindow>,
     tray: FallbackTray,
@@ -267,7 +303,7 @@ impl AppRuntime {
     fn new(
         owner: HWND,
         devices: Vec<DeviceInfo>,
-        rx: mpsc::Receiver<BatteryReading>,
+        rx: mpsc::Receiver<ReaderMsg>,
         state_dir: PathBuf,
     ) -> Self {
         Self {
@@ -287,8 +323,8 @@ impl AppRuntime {
 
     fn drain_readings(&mut self) -> bool {
         let mut changed = false;
-        while let Ok(reading) = self.rx.try_recv() {
-            if self.state.apply(reading) {
+        while let Ok(msg) = self.rx.try_recv() {
+            if self.state.apply_msg(msg) {
                 changed = true;
             }
         }
@@ -1063,12 +1099,18 @@ fn is_relevant_setting_change(lparam: LPARAM) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{
-        BatteryReading, BatteryState::*, DeviceId, DeviceKind, HEADSET, MOUSE,
-    };
-    use crate::readers::all_devices;
+    use crate::model::{BatteryReading, BatteryState::*, DeviceId, DeviceKind};
+    use crate::readers::{all_devices, ReaderMsg};
     use crate::strip_text::Tone;
     use std::time::SystemTime;
+
+    fn headset_id() -> DeviceId {
+        DeviceId::new("hid:mchose:291D:385D")
+    }
+
+    fn mouse_id() -> DeviceId {
+        DeviceId::new("hid:rapoo:24AE:1413")
+    }
 
     fn r(d: DeviceId, p: Option<u8>, s: BatteryState) -> BatteryReading {
         BatteryReading {
@@ -1082,25 +1124,73 @@ mod tests {
     #[test]
     fn apply_reports_change_only_when_display_changes() {
         let mut s = State::new(all_devices());
-        assert!(s.apply(r(HEADSET, Some(30), Discharging)));
-        assert!(!s.apply(r(HEADSET, Some(30), Discharging)));
-        assert!(s.apply(r(HEADSET, None, Sleeping))); // dims, keeps 30%
+        assert!(s.apply(r(headset_id(), Some(30), Discharging)));
+        assert!(!s.apply(r(headset_id(), Some(30), Discharging)));
+        assert!(s.apply(r(headset_id(), None, Sleeping))); // dims, keeps 30%
         assert_eq!(s.items()[0].text, "30%");
         assert_eq!(s.items()[0].tone, Tone::Dimmed);
     }
 
     #[test]
-    fn items_in_fixed_order_headset_then_mouse() {
+    fn items_follow_display_order() {
         let s = State::new(all_devices());
         assert_eq!(s.items().len(), 2);
         assert_eq!(s.items()[0].kind, DeviceKind::Headset);
         assert_eq!(s.items()[1].text, "—");
+
+        let mut dyn_state = State::new(Vec::new());
+        let other = DeviceInfo {
+            id: DeviceId::new("bt:other"),
+            kind: DeviceKind::Other,
+            name: "z".to_string(),
+            model: String::new(),
+        };
+        let mouse_b = DeviceInfo {
+            id: DeviceId::new("hid:rapoo:24AE:0002"),
+            kind: DeviceKind::Mouse,
+            name: "b".to_string(),
+            model: String::new(),
+        };
+        let headset_a = DeviceInfo {
+            id: DeviceId::new("hid:mchose:291D:0001"),
+            kind: DeviceKind::Headset,
+            name: "a".to_string(),
+            model: String::new(),
+        };
+        let mouse_a2 = DeviceInfo {
+            id: DeviceId::new("hid:rapoo:24AE:0001"),
+            kind: DeviceKind::Mouse,
+            name: "A2".to_string(),
+            model: String::new(),
+        };
+
+        assert!(dyn_state.apply_msg(ReaderMsg::Seen(other)));
+        assert!(dyn_state.apply_msg(ReaderMsg::Seen(mouse_b)));
+        assert!(dyn_state.apply_msg(ReaderMsg::Seen(headset_a.clone())));
+        assert!(dyn_state.apply_msg(ReaderMsg::Seen(mouse_a2)));
+        // Duplicate Seen does not report change and preserves readings.
+        assert!(dyn_state.apply_msg(ReaderMsg::Reading(r(
+            headset_a.id.clone(),
+            Some(75),
+            Discharging
+        ))));
+        assert!(!dyn_state.apply_msg(ReaderMsg::Seen(headset_a)));
+
+        let items = dyn_state.items();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].kind, DeviceKind::Headset);
+        assert_eq!(items[0].text, "75%");
+        assert_eq!(items[1].kind, DeviceKind::Mouse);
+        assert_eq!(items[2].kind, DeviceKind::Mouse);
+        assert_eq!(items[3].kind, DeviceKind::Other);
+        assert!(dyn_state.tooltip_for(1).starts_with("A2 "));
+        assert!(dyn_state.tooltip_for(2).starts_with("b "));
     }
 
     #[test]
     fn tooltip_text() {
         let mut s = State::new(all_devices());
-        s.apply(r(HEADSET, Some(30), Discharging));
+        s.apply(r(headset_id(), Some(30), Discharging));
         assert_eq!(
             s.tooltip_for(0),
             "Fone · MCHOSE V9 PRO · 30% · descarregando"
@@ -1112,42 +1202,42 @@ mod tests {
         let mut s = State::new(all_devices());
         assert_eq!(s.tooltip_for(1), "Mouse · Rapoo · — · desconhecido");
 
-        s.apply(r(HEADSET, Some(50), Charging));
+        s.apply(r(headset_id(), Some(50), Charging));
         assert_eq!(s.tooltip_for(0), "Fone · MCHOSE V9 PRO · 50% · carregando");
 
-        s.apply(r(HEADSET, Some(100), Full));
+        s.apply(r(headset_id(), Some(100), Full));
         assert_eq!(s.tooltip_for(0), "Fone · MCHOSE V9 PRO · 100% · carregado");
 
-        s.apply(r(HEADSET, None, Sleeping));
+        s.apply(r(headset_id(), None, Sleeping));
         assert_eq!(s.tooltip_for(0), "Fone · MCHOSE V9 PRO · 100% · dormindo");
 
-        s.apply(r(MOUSE, None, Disconnected));
+        s.apply(r(mouse_id(), None, Disconnected));
         assert_eq!(s.tooltip_for(1), "Mouse · Rapoo · — · desconectado");
 
-        s.apply(r(MOUSE, Some(42), Unknown));
+        s.apply(r(mouse_id(), Some(42), Unknown));
         assert_eq!(s.tooltip_for(1), "Mouse · Rapoo · 42% · desconhecido");
     }
 
     #[test]
     fn unknown_device_id_is_ignored() {
         let mut s = State::new(all_devices());
-        assert!(!s.apply(r(DeviceId("other"), Some(50), Discharging)));
+        assert!(!s.apply(r(DeviceId::new("other"), Some(50), Discharging)));
     }
 
     #[test]
     fn combined_tooltip_and_tray_items_match_state() {
         let mut s = State::new(all_devices());
-        s.apply(r(HEADSET, Some(90), Discharging));
+        s.apply(r(headset_id(), Some(90), Discharging));
         assert_eq!(
             s.combined_tooltip(),
             "Fone · MCHOSE V9 PRO · 90% · descarregando\nMouse · Rapoo · — · desconhecido"
         );
         let tray = s.tray_items();
         assert_eq!(tray.len(), 2);
-        assert_eq!(tray[0].0.id, HEADSET);
+        assert_eq!(tray[0].0.id, headset_id());
         assert_eq!(tray[0].1.text, "90%");
         assert_eq!(tray[0].2, "Fone · MCHOSE V9 PRO · 90% · descarregando");
-        assert_eq!(tray[1].0.id, MOUSE);
+        assert_eq!(tray[1].0.id, mouse_id());
         assert_eq!(tray[1].1.text, "—");
     }
 

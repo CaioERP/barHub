@@ -1,5 +1,6 @@
-//! Battery reader trait, rescan signal, and reader thread spawning.
+//! Battery reader trait, reader messages, rescan signal, and reader thread spawning.
 
+pub mod bluetooth;
 pub mod hid_util;
 pub mod mchose;
 pub mod rapoo;
@@ -10,7 +11,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::model::{self, BatteryReading, BatteryState, DeviceId, DeviceInfo};
+use crate::model::{self, BatteryReading, BatteryState, DeviceInfo};
+
+/// Messages sent by battery reader threads to the UI thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReaderMsg {
+    Seen(DeviceInfo),
+    Reading(BatteryReading),
+}
 
 /// Shared wake-up signal used to prompt sleeping reader threads to re-scan USB
 /// HID collections immediately (for example on `WM_DEVICECHANGE`).
@@ -78,7 +86,7 @@ impl RescanSignal {
 /// Runtime context shared with every battery reader thread.
 #[derive(Clone)]
 pub struct ReaderCtx {
-    pub tx: Sender<BatteryReading>,
+    pub tx: Sender<ReaderMsg>,
     pub notify: Arc<dyn Fn() + Send + Sync>,
     pub rescan: RescanSignal,
     pub stop: Arc<AtomicBool>,
@@ -89,20 +97,35 @@ impl ReaderCtx {
         self.stop.load(Ordering::Relaxed)
     }
 
-    /// Emit a reading through `model::should_emit` and invoke `notify()`.
-    pub(crate) fn emit(&self, last_sent: &mut Option<BatteryReading>, reading: BatteryReading) {
-        if !model::should_emit(last_sent.as_ref(), &reading) {
+    /// Emit `ReaderMsg::Seen` once per reader lifetime before the first reading,
+    /// then emit `ReaderMsg::Reading` if `model::should_emit` passes, and invoke `notify()`.
+    pub fn emit(
+        &self,
+        info: &DeviceInfo,
+        reading: BatteryReading,
+        last: &mut Option<BatteryReading>,
+    ) {
+        let first = last.is_none();
+        if !first && !model::should_emit(last.as_ref(), &reading) {
             return;
         }
-        *last_sent = Some(reading);
+
+        if first {
+            if let Err(e) = self.tx.send(ReaderMsg::Seen(info.clone())) {
+                log::debug!("Reader channel closed before Seen for {}: {e}", info.id.0);
+                return;
+            }
+        }
+
+        *last = Some(reading.clone());
         log::info!(
             "Battery reading: {} percent={:?} state={:?}",
             reading.device.0,
             reading.percent,
             reading.state
         );
-        if let Err(e) = self.tx.send(reading) {
-            log::debug!("Reading channel closed for {}: {e}", reading.device.0);
+        if let Err(e) = self.tx.send(ReaderMsg::Reading(reading)) {
+            log::debug!("Reading channel closed for {}: {e}", info.id.0);
             return;
         }
         (self.notify)();
@@ -111,16 +134,16 @@ impl ReaderCtx {
     /// Convenience helper to emit a `Disconnected` reading without a percentage.
     pub(crate) fn emit_disconnected(
         &self,
-        device: DeviceId,
-        last_sent: &mut Option<BatteryReading>,
+        info: &DeviceInfo,
+        last: &mut Option<BatteryReading>,
     ) {
         let reading = BatteryReading {
-            device,
+            device: info.id.clone(),
             percent: None,
             state: BatteryState::Disconnected,
             at: SystemTime::now(),
         };
-        self.emit(last_sent, reading);
+        self.emit(info, reading, last);
     }
 
     /// Wait up to `timeout` for a rescan notification while checking `stop`
@@ -184,8 +207,18 @@ pub fn spawn_all(ctx: ReaderCtx) -> Vec<JoinHandle<()>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{DeviceId, DeviceKind};
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
+
+    fn sample_headset() -> DeviceInfo {
+        DeviceInfo {
+            id: DeviceId::new("hid:mchose:291D:385D"),
+            kind: DeviceKind::Headset,
+            name: "Fone".to_string(),
+            model: "MCHOSE V9 PRO".to_string(),
+        }
+    }
 
     #[test]
     fn rescan_wakes_waiter_early() {
@@ -226,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn emit_filters_duplicates_and_calls_notify() {
+    fn emit_sends_seen_once_filters_duplicates_and_calls_notify() {
         let (tx, rx) = mpsc::channel();
         let hits = Arc::new(AtomicUsize::new(0));
         let hits2 = Arc::clone(&hits);
@@ -239,22 +272,37 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
         };
 
+        let info = sample_headset();
         let mut last = None;
         let r1 = BatteryReading {
-            device: model::HEADSET,
+            device: info.id.clone(),
             percent: Some(90),
             state: BatteryState::Discharging,
             at: SystemTime::UNIX_EPOCH,
         };
-        ctx.emit(&mut last, r1);
-        ctx.emit(&mut last, r1);
-        ctx.emit_disconnected(model::HEADSET, &mut last);
-        ctx.emit_disconnected(model::HEADSET, &mut last);
+        ctx.emit(&info, r1.clone(), &mut last);
+        ctx.emit(&info, r1, &mut last);
+        ctx.emit_disconnected(&info, &mut last);
+        ctx.emit_disconnected(&info, &mut last);
 
         let received: Vec<_> = rx.try_iter().collect();
-        assert_eq!(received.len(), 2);
-        assert_eq!(received[0].percent, Some(90));
-        assert_eq!(received[1].state, BatteryState::Disconnected);
+        assert_eq!(received.len(), 3);
+        assert_eq!(received[0], ReaderMsg::Seen(info.clone()));
+        match &received[1] {
+            ReaderMsg::Reading(r) => {
+                assert_eq!(r.device, info.id);
+                assert_eq!(r.percent, Some(90));
+                assert_eq!(r.state, BatteryState::Discharging);
+            }
+            other => panic!("expected Reading, got {other:?}"),
+        }
+        match &received[2] {
+            ReaderMsg::Reading(r) => {
+                assert_eq!(r.device, info.id);
+                assert_eq!(r.state, BatteryState::Disconnected);
+            }
+            other => panic!("expected Disconnected Reading, got {other:?}"),
+        }
         assert_eq!(hits.load(Ordering::Relaxed), 2);
     }
 
@@ -262,7 +310,9 @@ mod tests {
     fn all_devices_returns_headset_then_mouse() {
         let devices = all_devices();
         assert_eq!(devices.len(), 2);
-        assert_eq!(devices[0], model::HEADSET_INFO);
-        assert_eq!(devices[1], model::MOUSE_INFO);
+        assert_eq!(devices[0].id, DeviceId::new("hid:mchose:291D:385D"));
+        assert_eq!(devices[0].kind, DeviceKind::Headset);
+        assert_eq!(devices[1].id, DeviceId::new("hid:rapoo:24AE:1413"));
+        assert_eq!(devices[1].kind, DeviceKind::Mouse);
     }
 }

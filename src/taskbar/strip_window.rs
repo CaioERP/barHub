@@ -42,8 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_VISIBLE,
 };
 
-use crate::model::DeviceKind;
-use crate::strip_text::{StripItem, Tone};
+use crate::strip_text::{device_glyph, StripItem, Tone};
 use crate::taskbar::geometry::Rect;
 use crate::taskbar::theme::Theme;
 
@@ -65,9 +64,7 @@ const COMPACT_BOLT_TEXT_GAP_DIP: f32 = 3.0;
 const ITEM_GAP_DIP: f32 = 14.0;
 const PAD_X_DIP: f32 = 6.0;
 
-// Segoe Fluent Icons code points.
-const GLYPH_HEADPHONE: &str = "\u{E7F6}";
-const GLYPH_MOUSE: &str = "\u{E962}";
+// Segoe Fluent Icons code point for the charging bolt overlay.
 const GLYPH_LIGHTNING: &str = "\u{E945}";
 
 static REGISTER_CLASS: Once = Once::new();
@@ -543,13 +540,6 @@ impl Drop for StripWindow {
     }
 }
 
-fn device_glyph(kind: DeviceKind) -> &'static str {
-    match kind {
-        DeviceKind::Headset => GLYPH_HEADPHONE,
-        DeviceKind::Mouse => GLYPH_MOUSE,
-    }
-}
-
 fn create_text_format(
     factory: &IDWriteFactory,
     family: PCWSTR,
@@ -725,6 +715,7 @@ fn px_to_dip(px: i32, dpi: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::DeviceKind;
 
     #[test]
     fn dark_theme_colors() {

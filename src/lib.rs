@@ -1,6 +1,7 @@
 //! Core library for barHub, shared by binaries and tests.
 
 pub mod app;
+pub mod device_prefs;
 pub mod fallback_tray;
 pub mod logging;
 pub mod model;

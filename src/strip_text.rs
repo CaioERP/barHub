@@ -5,6 +5,22 @@ use crate::model::{BatteryReading, BatteryState, DeviceKind};
 /// Battery percentages strictly below this threshold render with `Tone::Low`.
 pub const LOW_THRESHOLD: u8 = 20;
 
+// Segoe Fluent Icons code points for each device kind.
+pub const GLYPH_HEADPHONE: &str = "\u{E7F6}";
+pub const GLYPH_MOUSE: &str = "\u{E962}";
+pub const GLYPH_KEYBOARD: &str = "\u{E765}";
+pub const GLYPH_OTHER: &str = "\u{E83F}";
+
+/// Return the Segoe Fluent Icons glyph corresponding to `kind`.
+pub fn device_glyph(kind: DeviceKind) -> &'static str {
+    match kind {
+        DeviceKind::Headset => GLYPH_HEADPHONE,
+        DeviceKind::Mouse => GLYPH_MOUSE,
+        DeviceKind::Keyboard => GLYPH_KEYBOARD,
+        DeviceKind::Other => GLYPH_OTHER,
+    }
+}
+
 /// Visual emphasis for a battery item in the taskbar strip or fallback tray icon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
@@ -63,12 +79,12 @@ pub fn strip_item(kind: DeviceKind, reading: Option<&BatteryReading>) -> StripIt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{BatteryState::*, DeviceKind::*, HEADSET};
+    use crate::model::{BatteryState::*, DeviceId, DeviceKind::*};
     use std::time::SystemTime;
 
     fn r(p: Option<u8>, s: BatteryState) -> BatteryReading {
         BatteryReading {
-            device: HEADSET,
+            device: DeviceId::new("hid:mchose:291D:385D"),
             percent: p,
             state: s,
             at: SystemTime::UNIX_EPOCH,
@@ -150,5 +166,21 @@ mod tests {
     fn disconnected_with_last_value_is_dimmed_value() {
         let i = strip_item(Mouse, Some(&r(Some(70), Disconnected)));
         assert_eq!((i.text.as_str(), i.tone), ("70%", Tone::Dimmed));
+    }
+
+    #[test]
+    fn keyboard_and_other_items_and_glyphs() {
+        let kb = strip_item(Keyboard, Some(&r(Some(85), Discharging)));
+        assert_eq!(kb.kind, Keyboard);
+        assert_eq!(kb.text, "85%");
+        assert_eq!(device_glyph(Keyboard), "\u{E765}");
+
+        let other = strip_item(Other, Some(&r(Some(60), Discharging)));
+        assert_eq!(other.kind, Other);
+        assert_eq!(other.text, "60%");
+        assert_eq!(device_glyph(Other), "\u{E83F}");
+
+        assert_eq!(device_glyph(Headset), "\u{E7F6}");
+        assert_eq!(device_glyph(Mouse), "\u{E962}");
     }
 }

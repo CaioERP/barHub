@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use barhub::model::BatteryReading;
-use barhub::readers::{all_devices, spawn_all, ReaderCtx, RescanSignal};
+use barhub::model::{BatteryReading, DeviceInfo};
+use barhub::readers::{all_devices, spawn_all, ReaderCtx, ReaderMsg, RescanSignal};
 
 static START: OnceLock<Instant> = OnceLock::new();
 
@@ -40,18 +40,36 @@ impl log::Log for StderrLogger {
     fn flush(&self) {}
 }
 
+fn format_seen(start: Instant, info: &DeviceInfo) -> String {
+    format!(
+        "+{:>7.3}s  SEEN  {:<24} kind={:?} name={:?} model={:?}",
+        start.elapsed().as_secs_f64(),
+        info.id.0,
+        info.kind,
+        info.name,
+        info.model
+    )
+}
+
 fn format_reading(start: Instant, r: &BatteryReading) -> String {
     let pct = match r.percent {
         Some(p) => format!("{p}%"),
         None => "—".to_string(),
     };
     format!(
-        "+{:>7.3}s  {:<14} percent={:<4} state={:?}",
+        "+{:>7.3}s  {:<24} percent={:<4} state={:?}",
         start.elapsed().as_secs_f64(),
         r.device.0,
         pct,
         r.state
     )
+}
+
+fn format_msg(start: Instant, msg: &ReaderMsg) -> String {
+    match msg {
+        ReaderMsg::Seen(info) => format_seen(start, info),
+        ReaderMsg::Reading(r) => format_reading(start, r),
+    }
 }
 
 fn main() {
@@ -109,9 +127,9 @@ fn main() {
             break;
         }
         match rx.recv_timeout(remaining.min(Duration::from_millis(500))) {
-            Ok(reading) => {
+            Ok(msg) => {
                 count += 1;
-                println!("{}", format_reading(start, &reading));
+                println!("{}", format_msg(start, &msg));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -133,9 +151,9 @@ fn main() {
     }
     let join_elapsed = join_start.elapsed();
 
-    while let Ok(reading) = rx.try_recv() {
+    while let Ok(msg) = rx.try_recv() {
         count += 1;
-        println!("{}", format_reading(start, &reading));
+        println!("{}", format_msg(start, &msg));
     }
 
     println!(
