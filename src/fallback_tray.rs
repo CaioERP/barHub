@@ -16,9 +16,9 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -35,21 +35,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::model::DeviceInfo;
-use crate::strip_text::{StripItem, Tone};
+use crate::strip_text::{StripItem, Tone, GLYPH_OTHER};
 use crate::taskbar::geometry::scale;
 
 /// Callback message sent to the owner window when a fallback tray icon is clicked.
 pub const WM_APP_TRAY: u32 = WM_APP + 2;
+
+/// Dedicated tray icon identifier used for the single plain icon shown when all devices are hidden.
+const PLAIN_ICON_UID: u32 = 10_000;
 
 const PIN_HINT_TITLE: &str = "barHub está na bandeja";
 const PIN_HINT_BODY: &str =
     "Arraste os ícones do barHub para fora da setinha ^ para deixá-los sempre visíveis.";
 const PIN_HINT_MARKER: &str = "pin_hint_shown";
 
-/// Owns one `Shell_NotifyIconW` tray icon per device when the taskbar strip cannot fit.
+/// Owns one `Shell_NotifyIconW` tray icon per device when the taskbar strip cannot fit,
+/// or a single plain tray icon when all devices are hidden from the bar.
 pub struct FallbackTray {
     owner: HWND,
     active: Vec<ActiveIcon>,
+    plain: Option<ActiveIcon>,
     renderer: Option<IconRenderer>,
 }
 
@@ -64,25 +69,48 @@ impl FallbackTray {
         FallbackTray {
             owner,
             active: Vec::new(),
+            plain: None,
             renderer: None,
         }
     }
 
-    /// Adds or updates one tray icon per entry in `items`, destroying replaced `HICON`s.
-    pub fn show(&mut self, items: &[(DeviceInfo, StripItem, String)], dpi: u32) {
-        if items.is_empty() {
-            self.hide();
-            return;
-        }
-
+    fn ensure_renderer(&mut self) -> Option<&IconRenderer> {
         if self.renderer.is_none() {
             match IconRenderer::new() {
                 Ok(r) => self.renderer = Some(r),
                 Err(err) => {
                     warn!("fallback_tray: failed to initialize Direct2D renderer: {err}");
-                    return;
+                    return None;
                 }
             }
+        }
+        self.renderer.as_ref()
+    }
+
+    fn clear_device_icons(&mut self) {
+        for icon in self.active.drain(..) {
+            delete_notify_icon(self.owner, icon.uid);
+            destroy_icon(icon.hicon);
+        }
+    }
+
+    fn clear_plain_icon(&mut self) {
+        if let Some(icon) = self.plain.take() {
+            delete_notify_icon(self.owner, icon.uid);
+            destroy_icon(icon.hicon);
+        }
+    }
+
+    /// Adds or updates one tray icon per entry in `items`, destroying replaced `HICON`s.
+    pub fn show(&mut self, items: &[(DeviceInfo, StripItem, String)], dpi: u32) {
+        self.clear_plain_icon();
+        if items.is_empty() {
+            self.hide();
+            return;
+        }
+
+        if self.ensure_renderer().is_none() {
+            return;
         }
 
         let light_theme = system_uses_light_theme();
@@ -107,7 +135,7 @@ impl FallbackTray {
             nid.hIcon = new_hicon;
             nid.szTip = encode_utf16_fixed(tooltip);
 
-            if let Some(slot) = self.active.get_mut(idx) {
+            if let Some(slot) = self.active.iter_mut().find(|s| s.uid == uid) {
                 let modified = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() };
                 let ok = if modified {
                     true
@@ -138,20 +166,79 @@ impl FallbackTray {
         }
 
         // Remove any surplus icons if the item count shrank.
-        while self.active.len() > items.len() {
-            if let Some(removed) = self.active.pop() {
-                delete_notify_icon(self.owner, removed.uid);
-                destroy_icon(removed.hicon);
+        let limit = items.len() as u32;
+        let owner = self.owner;
+        self.active.retain(|icon| {
+            if icon.uid >= limit {
+                delete_notify_icon(owner, icon.uid);
+                destroy_icon(icon.hicon);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// Shows a single plain battery tray icon (used when all devices are hidden)
+    /// so the user can still right-click to open the menu.
+    pub fn show_plain(&mut self, tooltip: &str, dpi: u32) {
+        self.clear_device_icons();
+
+        if self.ensure_renderer().is_none() {
+            return;
+        }
+
+        let light_theme = system_uses_light_theme();
+        let size = icon_size_px(dpi);
+        let color = tone_color(Tone::Normal, light_theme);
+
+        let new_hicon = match self.renderer.as_ref().unwrap().render_plain_icon(color, size) {
+            Ok(icon) => icon,
+            Err(err) => {
+                warn!("fallback_tray: failed to render plain tray icon: {err}");
+                return;
+            }
+        };
+
+        let mut nid = base_nid(self.owner, PLAIN_ICON_UID);
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_APP_TRAY;
+        nid.hIcon = new_hicon;
+        nid.szTip = encode_utf16_fixed(tooltip);
+
+        if let Some(slot) = self.plain.as_mut() {
+            let modified = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() };
+            let ok = if modified {
+                true
+            } else {
+                unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() }
+            };
+
+            if ok {
+                let old_hicon = std::mem::replace(&mut slot.hicon, new_hicon);
+                destroy_icon(old_hicon);
+            } else {
+                warn!("fallback_tray: Shell_NotifyIconW modify/add failed for plain icon");
+                destroy_icon(new_hicon);
+            }
+        } else {
+            let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
+            if added {
+                self.plain = Some(ActiveIcon {
+                    uid: PLAIN_ICON_UID,
+                    hicon: new_hicon,
+                });
+            } else {
+                warn!("fallback_tray: Shell_NotifyIconW(NIM_ADD) failed for plain icon");
+                destroy_icon(new_hicon);
             }
         }
     }
 
-    /// Removes all tray icons and releases icon and Direct2D resources.
+    /// Removes all tray icons (per-device and plain) and releases icon and Direct2D resources.
     pub fn hide(&mut self) {
-        for icon in self.active.drain(..) {
-            delete_notify_icon(self.owner, icon.uid);
-            destroy_icon(icon.hicon);
-        }
+        self.clear_device_icons();
+        self.clear_plain_icon();
         self.renderer = None;
     }
 
@@ -395,10 +482,43 @@ impl IconRenderer {
         }
     }
 
+    fn make_glyph_format(&self, font_size: f32) -> Result<IDWriteTextFormat> {
+        unsafe {
+            let fmt = self.dwrite_factory.CreateTextFormat(
+                w!("Segoe Fluent Icons"),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                font_size,
+                w!("pt-BR"),
+            )?;
+            fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            Ok(fmt)
+        }
+    }
+
     fn render_bgra(&self, label: &str, color: D2D1_COLOR_F, size: i32) -> Result<(OwnedDib, Vec<u8>)> {
         let wide: Vec<u16> = label.encode_utf16().collect();
         let format = self.fit_text_format(&wide, size as f32)?;
+        self.render_formatted_bgra(&wide, &format, color, size)
+    }
 
+    fn render_plain_bgra(&self, color: D2D1_COLOR_F, size: i32) -> Result<(OwnedDib, Vec<u8>)> {
+        let wide: Vec<u16> = GLYPH_OTHER.encode_utf16().collect();
+        let format = self.make_glyph_format((size as f32 * 0.80).max(8.0))?;
+        self.render_formatted_bgra(&wide, &format, color, size)
+    }
+
+    fn render_formatted_bgra(
+        &self,
+        wide: &[u16],
+        format: &IDWriteTextFormat,
+        color: D2D1_COLOR_F,
+        size: i32,
+    ) -> Result<(OwnedDib, Vec<u8>)> {
         let dc = OwnedDc::new()?;
         let (color_bmp, pixels) = OwnedDib::new_bgra(dc.0, size, size)?;
 
@@ -430,8 +550,8 @@ impl IconRenderer {
                     bottom: size as f32,
                 };
                 self.target.DrawText(
-                    &wide,
-                    &format,
+                    wide,
+                    format,
                     &layout_rect,
                     &brush,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -451,8 +571,7 @@ impl IconRenderer {
         Ok((color_bmp, snapshot))
     }
 
-    fn render_icon(&self, label: &str, color: D2D1_COLOR_F, size: i32) -> Result<HICON> {
-        let (color_bmp, _) = self.render_bgra(label, color, size)?;
+    fn icon_from_dib(color_bmp: &OwnedDib, size: i32) -> Result<HICON> {
         let mask_bmp = OwnedBitmap::new_zero_mask(size, size)?;
         let info = ICONINFO {
             fIcon: TRUE,
@@ -462,6 +581,16 @@ impl IconRenderer {
             hbmColor: color_bmp.0,
         };
         unsafe { CreateIconIndirect(&info) }
+    }
+
+    fn render_icon(&self, label: &str, color: D2D1_COLOR_F, size: i32) -> Result<HICON> {
+        let (color_bmp, _) = self.render_bgra(label, color, size)?;
+        Self::icon_from_dib(&color_bmp, size)
+    }
+
+    fn render_plain_icon(&self, color: D2D1_COLOR_F, size: i32) -> Result<HICON> {
+        let (color_bmp, _) = self.render_plain_bgra(color, size)?;
+        Self::icon_from_dib(&color_bmp, size)
     }
 }
 
@@ -748,5 +877,26 @@ mod tests {
         assert!(marker.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_plain_icon_produces_valid_hicon_and_visible_glyph() {
+        let renderer = IconRenderer::new().expect("D2D/DWrite renderer");
+
+        for &(light, dpi) in &[(false, 96u32), (true, 96u32), (false, 144u32)] {
+            let color = tone_color(Tone::Normal, light);
+            let size = icon_size_px(dpi);
+            let hicon = renderer
+                .render_plain_icon(color, size)
+                .expect("render_plain_icon");
+            assert!(!hicon.is_invalid());
+            destroy_icon(hicon);
+        }
+
+        let (_bmp, px) = renderer
+            .render_plain_bgra(tone_color(Tone::Normal, false), 16)
+            .expect("render plain bgra");
+        let drawn = px.chunks_exact(4).filter(|p| p[3] >= 64).count();
+        assert!(drawn >= 8, "expected visible pixels for plain battery glyph, got {drawn}");
     }
 }

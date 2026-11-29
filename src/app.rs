@@ -1,7 +1,7 @@
 //! Application state and Win32 UI-thread message loop.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -25,12 +25,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, UnregisterClassW, UnregisterDeviceNotification, DBT_DEVICEARRIVAL,
     DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_WINDOW_HANDLE,
     DEV_BROADCAST_DEVICEINTERFACE_W, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, GWLP_USERDATA,
-    GWL_STYLE, HDEVNOTIFY, MF_STRING, MSG, OBJID_WINDOW, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_NULL,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_OVERLAPPED,
+    GWL_STYLE, HDEVNOTIFY, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, OBJID_WINDOW,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WM_APP,
+    WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CHILD,
+    WS_OVERLAPPED,
 };
 
+use crate::device_prefs::{self, Prefs};
 use crate::fallback_tray::{FallbackTray, WM_APP_TRAY};
 use crate::logging;
 use crate::model::{self, BatteryReading, BatteryState, DeviceId, DeviceInfo};
@@ -61,14 +63,16 @@ const RELAYOUT_DEBOUNCE_MS: u32 = 500;
 const RELAYOUT_RETRY_BUSY_MS: u32 = 200;
 const TASKBAR_RETRY_MS: u32 = 5_000;
 const CMD_EXIT: usize = 1001;
+const CMD_DEVICE_BASE: usize = 2000;
 
 // Shared window handles accessed by the WinEventHook callback on the UI thread.
 static OWNER_HWND: AtomicIsize = AtomicIsize::new(0);
 static STRIP_HWND: AtomicIsize = AtomicIsize::new(0);
 
-/// Pure UI-facing state tracking known devices and their latest merged battery reading.
+/// Pure UI-facing state tracking known devices, hidden flags, and their latest merged battery reading.
 pub struct State {
     devices: BTreeMap<DeviceId, (DeviceInfo, Option<BatteryReading>)>,
+    hidden: BTreeSet<DeviceId>,
 }
 
 impl State {
@@ -78,7 +82,49 @@ impl State {
         for info in devices {
             map.insert(info.id.clone(), (info, None));
         }
-        Self { devices: map }
+        Self {
+            devices: map,
+            hidden: BTreeSet::new(),
+        }
+    }
+
+    /// Create initial state from persisted preferences, loading all known devices
+    /// with no readings yet (rendered as `"—"`) and preserving hidden flags.
+    pub fn from_prefs(prefs: &Prefs) -> Self {
+        let mut map = BTreeMap::new();
+        let mut hidden = BTreeSet::new();
+        for dev in &prefs.known {
+            map.insert(dev.id.clone(), (dev.to_device_info(), None));
+            if dev.hidden {
+                hidden.insert(dev.id.clone());
+            }
+        }
+        Self {
+            devices: map,
+            hidden,
+        }
+    }
+
+    /// Mark `id` as hidden or visible in the bar.
+    ///
+    /// Returns `true` if the hidden state changed for a known device.
+    pub fn set_hidden(&mut self, id: &DeviceId, hidden: bool) -> bool {
+        let changed = if hidden {
+            self.hidden.insert(id.clone())
+        } else {
+            self.hidden.remove(id)
+        };
+        changed && self.devices.contains_key(id)
+    }
+
+    /// Return whether `id` is currently hidden from the bar.
+    pub fn is_hidden(&self, id: &DeviceId) -> bool {
+        self.hidden.contains(id)
+    }
+
+    /// Return whether any device (visible or hidden) is known in this session.
+    pub fn has_any_device(&self) -> bool {
+        !self.devices.is_empty()
     }
 
     /// Apply an incoming `ReaderMsg` (`Seen` or `Reading`).
@@ -86,28 +132,34 @@ impl State {
     /// Returns `true` only when the visible strip items or tooltips changed.
     pub fn apply_msg(&mut self, msg: ReaderMsg) -> bool {
         match msg {
-            ReaderMsg::Seen(info) => match self.devices.get_mut(&info.id) {
-                Some(entry) => {
-                    if entry.0 != info {
-                        entry.0 = info;
-                        true
-                    } else {
-                        false
+            ReaderMsg::Seen(info) => {
+                let is_hidden = self.hidden.contains(&info.id);
+                let updated = match self.devices.get_mut(&info.id) {
+                    Some(entry) => {
+                        if entry.0 != info {
+                            entry.0 = info;
+                            true
+                        } else {
+                            false
+                        }
                     }
-                }
-                None => {
-                    self.devices.insert(info.id.clone(), (info, None));
-                    true
-                }
-            },
+                    None => {
+                        self.devices.insert(info.id.clone(), (info, None));
+                        true
+                    }
+                };
+                updated && !is_hidden
+            }
             ReaderMsg::Reading(reading) => self.apply(reading),
         }
     }
 
     /// Merge `reading` into the corresponding device slot.
     ///
-    /// Returns `true` only when the rendered `StripItem` or tooltip text changed.
+    /// Hidden devices still have their readings merged and retained, but return `false`
+    /// so the UI skips unnecessary repaints.
     pub fn apply(&mut self, reading: BatteryReading) -> bool {
+        let is_hidden = self.hidden.contains(&reading.device);
         let Some((info, slot)) = self.devices.get_mut(&reading.device) else {
             return false;
         };
@@ -118,47 +170,55 @@ impl State {
         let merged = model::merge(slot.as_ref(), reading);
         *slot = Some(merged);
 
+        if is_hidden {
+            return false;
+        }
+
         let new_item = strip_text::strip_item(info.kind, slot.as_ref());
         let new_tip = format_tooltip(info, slot.as_ref());
 
         old_item != new_item || old_tip != new_tip
     }
 
-    fn ordered_entries(&self) -> Vec<&(DeviceInfo, Option<BatteryReading>)> {
-        let mut entries: Vec<_> = self.devices.values().collect();
+    fn visible_ordered_entries(&self) -> Vec<&(DeviceInfo, Option<BatteryReading>)> {
+        let mut entries: Vec<_> = self
+            .devices
+            .values()
+            .filter(|(info, _)| !self.hidden.contains(&info.id))
+            .collect();
         entries.sort_by(|(a, _), (b, _)| model::display_order(a, b));
         entries
     }
 
-    /// Return display-ready strip items in `model::display_order`.
+    /// Return display-ready strip items for visible (non-hidden) devices in `model::display_order`.
     pub fn items(&self) -> Vec<StripItem> {
-        self.ordered_entries()
+        self.visible_ordered_entries()
             .into_iter()
             .map(|(info, reading)| strip_text::strip_item(info.kind, reading.as_ref()))
             .collect()
     }
 
-    /// Format the Portuguese tooltip string for display-ordered device index `i`.
+    /// Format the Portuguese tooltip string for display-ordered visible device index `i`.
     pub fn tooltip_for(&self, i: usize) -> String {
-        let ordered = self.ordered_entries();
+        let ordered = self.visible_ordered_entries();
         let Some((info, reading)) = ordered.get(i) else {
             return String::new();
         };
         format_tooltip(info, reading.as_ref())
     }
 
-    /// Multi-line tooltip combining all devices for the taskbar strip window.
+    /// Multi-line tooltip combining all visible devices for the taskbar strip window.
     pub fn combined_tooltip(&self) -> String {
-        self.ordered_entries()
+        self.visible_ordered_entries()
             .into_iter()
             .map(|(info, reading)| format_tooltip(info, reading.as_ref()))
             .collect::<Vec<_>>()
             .join("\n")
     }
 
-    /// Build the `(DeviceInfo, StripItem, tooltip)` list expected by `FallbackTray::show`.
+    /// Build the `(DeviceInfo, StripItem, tooltip)` list for visible devices expected by `FallbackTray::show`.
     pub fn tray_items(&self) -> Vec<(DeviceInfo, StripItem, String)> {
-        self.ordered_entries()
+        self.visible_ordered_entries()
             .into_iter()
             .map(|(info, reading)| {
                 let item = strip_text::strip_item(info.kind, reading.as_ref());
@@ -167,6 +227,34 @@ impl State {
             })
             .collect()
     }
+}
+
+/// Pure right-click popup menu model: all known devices in `model::display_order`,
+/// returning `(id, display_name, shown)` where `shown` is `true` when checked.
+pub fn menu_items(state: &State, prefs: &Prefs) -> Vec<(DeviceId, String, bool)> {
+    let mut by_id: BTreeMap<DeviceId, DeviceInfo> = BTreeMap::new();
+    for dev in &prefs.known {
+        by_id.insert(dev.id.clone(), dev.to_device_info());
+    }
+    for (info, _) in state.devices.values() {
+        by_id.insert(info.id.clone(), info.clone());
+    }
+
+    let mut ordered: Vec<DeviceInfo> = by_id.into_values().collect();
+    ordered.sort_by(model::display_order);
+
+    ordered
+        .into_iter()
+        .map(|info| {
+            let shown = !prefs.is_hidden(&info.id);
+            let label = if info.name.is_empty() {
+                info.id.0.to_string()
+            } else {
+                info.name
+            };
+            (info.id, label, shown)
+        })
+        .collect()
 }
 
 fn format_tooltip(info: &DeviceInfo, reading: Option<&BatteryReading>) -> String {
@@ -275,9 +363,15 @@ impl UiaTracker {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LayoutMode {
+    Strip(StripMode),
+    PlainTray,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RenderedSnapshot {
-    mode: StripMode,
+    mode: LayoutMode,
     rect: Option<Rect>,
     theme: Theme,
     dpi: u32,
@@ -287,6 +381,7 @@ struct RenderedSnapshot {
 
 struct AppRuntime {
     owner: HWND,
+    prefs: Prefs,
     state: State,
     rx: mpsc::Receiver<ReaderMsg>,
     state_dir: PathBuf,
@@ -294,7 +389,7 @@ struct AppRuntime {
     tray: FallbackTray,
     uia: UiaTracker,
     last_taskbar_hwnd: Option<HWND>,
-    last_mode: Option<StripMode>,
+    last_mode: Option<LayoutMode>,
     last_rendered: Option<RenderedSnapshot>,
     taskbar_missing: bool,
 }
@@ -302,13 +397,15 @@ struct AppRuntime {
 impl AppRuntime {
     fn new(
         owner: HWND,
-        devices: Vec<DeviceInfo>,
+        prefs: Prefs,
         rx: mpsc::Receiver<ReaderMsg>,
         state_dir: PathBuf,
     ) -> Self {
+        let state = State::from_prefs(&prefs);
         Self {
             owner,
-            state: State::new(devices),
+            prefs,
+            state,
             rx,
             state_dir,
             strip: None,
@@ -323,18 +420,46 @@ impl AppRuntime {
 
     fn drain_readings(&mut self) -> bool {
         let mut changed = false;
+        let mut prefs_dirty = false;
         while let Ok(msg) = self.rx.try_recv() {
+            if let ReaderMsg::Seen(ref info) = msg {
+                if self.prefs.remember(info) {
+                    prefs_dirty = true;
+                }
+            }
             if self.state.apply_msg(msg) {
                 changed = true;
             }
         }
+        if prefs_dirty {
+            if let Err(e) = self.prefs.save(&self.state_dir) {
+                log::warn!("Failed to save device prefs: {e}");
+            }
+        }
         changed
+    }
+
+    fn toggle_device_hidden(&mut self, id: &DeviceId) {
+        if let Some((info, _)) = self.state.devices.get(id) {
+            if self.prefs.known.iter().all(|k| k.id != *id) {
+                self.prefs.remember(info);
+            }
+        }
+        let new_hidden = !self.prefs.is_hidden(id);
+        self.prefs.set_hidden(id, new_hidden);
+        self.state.set_hidden(id, new_hidden);
+        if let Err(e) = self.prefs.save(&self.state_dir) {
+            log::warn!("Failed to save device prefs after toggle: {e}");
+        }
+        log::info!("Toggled device {} -> hidden={new_hidden}", id.0);
+        self.relayout(true);
     }
 
     fn on_taskbar_created(&mut self) {
         self.drop_strip();
         self.uia.invalidate();
         self.last_taskbar_hwnd = None;
+        self.last_mode = None;
         self.last_rendered = None;
     }
 
@@ -379,6 +504,22 @@ impl AppRuntime {
         }
 
         let taskbar_changed = self.last_taskbar_hwnd != Some(tb.taskbar_hwnd);
+        let items = self.state.items();
+        let theme = theme::current_theme();
+
+        if items.is_empty() {
+            if taskbar_changed {
+                self.drop_strip();
+                self.uia.invalidate();
+                self.last_taskbar_hwnd = Some(tb.taskbar_hwnd);
+                self.last_rendered = None;
+            } else if let Some(strip) = self.strip.as_mut() {
+                strip.hide();
+            }
+            self.apply_plain_tray(&tb, theme);
+            return;
+        }
+
         let strip_dead = match &self.strip {
             Some(s) => !unsafe { IsWindow(Some(s.hwnd())).as_bool() },
             None => true,
@@ -415,9 +556,7 @@ impl AppRuntime {
         // Lay out immediately using cached `free_left` (or conservative fallback on first run)
         // so the UI thread never blocks on UI Automation.
         let free_left = self.uia.effective_free_left(tb.taskbar, tb.dpi);
-        let items = self.state.items();
         let tooltip = self.state.combined_tooltip();
-        let theme = theme::current_theme();
 
         if self.strip.is_some() {
             self.apply_strip_or_fallback(&tb, free_left, items, tooltip, theme);
@@ -480,14 +619,15 @@ impl AppRuntime {
 
         let (full_w, compact_w) = strip.measure(&items, tb.dpi);
         let mode = geometry::choose_mode(free_left, tb.tray_left, full_w, compact_w, tb.dpi);
+        let layout_mode = LayoutMode::Strip(mode);
 
-        if self.last_mode != Some(mode) {
+        if self.last_mode != Some(layout_mode) {
             log::info!(
                 "Layout mode -> {mode:?} (free_left={free_left}, tray_left={}, full_w={full_w}, compact_w={compact_w}, dpi={}, theme={theme:?})",
                 tb.tray_left,
                 tb.dpi
             );
-            self.last_mode = Some(mode);
+            self.last_mode = Some(layout_mode);
         }
 
         match mode {
@@ -496,7 +636,7 @@ impl AppRuntime {
                 let width = if compact { compact_w } else { full_w };
                 let rect = geometry::strip_rect(tb.taskbar, tb.tray_left, width, tb.dpi);
                 let snapshot = RenderedSnapshot {
-                    mode,
+                    mode: layout_mode,
                     rect: Some(rect),
                     theme,
                     dpi: tb.dpi,
@@ -513,7 +653,7 @@ impl AppRuntime {
             }
             StripMode::Fallback => {
                 let snapshot = RenderedSnapshot {
-                    mode,
+                    mode: layout_mode,
                     rect: None,
                     theme,
                     dpi: tb.dpi,
@@ -539,13 +679,13 @@ impl AppRuntime {
         tooltip: String,
         theme: Theme,
     ) {
-        let mode = StripMode::Fallback;
-        if self.last_mode != Some(mode) {
+        let layout_mode = LayoutMode::Strip(StripMode::Fallback);
+        if self.last_mode != Some(layout_mode) {
             log::info!("Layout mode -> Fallback (strip unavailable, dpi={})", tb.dpi);
-            self.last_mode = Some(mode);
+            self.last_mode = Some(layout_mode);
         }
         let snapshot = RenderedSnapshot {
-            mode,
+            mode: layout_mode,
             rect: None,
             theme,
             dpi: tb.dpi,
@@ -558,6 +698,32 @@ impl AppRuntime {
         let tray_items = self.state.tray_items();
         self.tray.show(&tray_items, tb.dpi);
         self.tray.show_pin_hint_once(&self.state_dir);
+        self.last_rendered = Some(snapshot);
+    }
+
+    fn apply_plain_tray(&mut self, tb: &TaskbarInfo, theme: Theme) {
+        let layout_mode = LayoutMode::PlainTray;
+        if self.last_mode != Some(layout_mode) {
+            log::info!(
+                "Layout mode -> PlainTray (no visible items, dpi={}, theme={theme:?})",
+                tb.dpi
+            );
+            self.last_mode = Some(layout_mode);
+        }
+        let tooltip = plain_tray_tooltip(self.state.has_any_device() || !self.prefs.known.is_empty())
+            .to_string();
+        let snapshot = RenderedSnapshot {
+            mode: layout_mode,
+            rect: None,
+            theme,
+            dpi: tb.dpi,
+            items: Vec::new(),
+            tooltip,
+        };
+        if self.last_rendered.as_ref() == Some(&snapshot) {
+            return;
+        }
+        self.tray.show_plain(&snapshot.tooltip, tb.dpi);
         self.last_rendered = Some(snapshot);
     }
 
@@ -671,8 +837,13 @@ pub fn run() -> Result<()> {
         stop: Arc::clone(&stop),
     };
 
-    let devices = readers::all_devices();
-    let runtime = AppRuntime::new(owner, devices, rx, state_dir);
+    let (prefs, prefs_dirty) = device_prefs::load_checked(&state_dir);
+    if prefs_dirty {
+        if let Err(e) = prefs.save(&state_dir) {
+            log::warn!("Failed to rewrite cleaned device prefs: {e}");
+        }
+    }
+    let runtime = AppRuntime::new(owner, prefs, rx, state_dir);
     let ctx = Box::new(WindowContext {
         rescan: rescan.clone(),
         stop: Arc::clone(&stop),
@@ -991,9 +1162,7 @@ fn handle_main_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> 
             } else if wparam.0 == 1 {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                if show_exit_menu(hwnd, x, y) {
-                    initiate_exit(ctx, hwnd);
-                }
+                handle_context_menu(ctx, hwnd, x, y);
             }
             LRESULT(0)
         }
@@ -1009,9 +1178,7 @@ fn handle_main_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> 
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
                     let mut pt = POINT::default();
                     let _ = unsafe { GetCursorPos(&mut pt) };
-                    if show_exit_menu(hwnd, pt.x, pt.y) {
-                        initiate_exit(ctx, hwnd);
-                    }
+                    handle_context_menu(ctx, hwnd, pt.x, pt.y);
                 }
                 _ => {}
             }
@@ -1043,19 +1210,73 @@ fn initiate_exit(ctx: &WindowContext, owner: HWND) {
     }
 }
 
-/// Show a minimal right-click popup menu with a single `Sair` item.
-/// Returns `true` if the user clicked `Sair`.
-fn show_exit_menu(owner: HWND, x: i32, y: i32) -> bool {
+fn plain_tray_tooltip(has_known_devices: bool) -> &'static str {
+    if has_known_devices {
+        "barHub · todos os aparelhos ocultos"
+    } else {
+        "barHub · aguardando aparelhos"
+    }
+}
+
+enum MenuAction {
+    None,
+    Exit,
+    ToggleDevice(DeviceId),
+}
+
+fn escape_menu_label(label: &str) -> String {
+    label.replace('&', "&&")
+}
+
+fn handle_context_menu(ctx: &WindowContext, owner: HWND, x: i32, y: i32) {
+    let entries = match ctx.runtime.try_borrow() {
+        Ok(rt) => menu_items(&rt.state, &rt.prefs),
+        Err(_) => return,
+    };
+
+    match show_context_menu(owner, x, y, &entries) {
+        MenuAction::None => {}
+        MenuAction::Exit => initiate_exit(ctx, owner),
+        MenuAction::ToggleDevice(id) => {
+            if let Ok(mut rt) = ctx.runtime.try_borrow_mut() {
+                rt.toggle_device_hidden(&id);
+            }
+        }
+    }
+}
+
+/// Show the right-click popup menu listing every known device as a checkable item
+/// (checked = shown in bar), followed by a separator and `Sair`.
+fn show_context_menu(
+    owner: HWND,
+    x: i32,
+    y: i32,
+    entries: &[(DeviceId, String, bool)],
+) -> MenuAction {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             log::warn!("CreatePopupMenu failed");
-            return false;
+            return MenuAction::None;
         };
 
-        let append_ok = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("Sair")).is_ok();
-        if !append_ok {
+        for (idx, (_id, name, shown)) in entries.iter().enumerate() {
+            let flags = MF_STRING | if *shown { MF_CHECKED } else { MF_UNCHECKED };
+            let escaped = escape_menu_label(name);
+            let wide: Vec<u16> = escaped.encode_utf16().chain(std::iter::once(0)).collect();
+            if AppendMenuW(menu, flags, CMD_DEVICE_BASE + idx, PCWSTR(wide.as_ptr())).is_err() {
+                let _ = DestroyMenu(menu);
+                return MenuAction::None;
+            }
+        }
+
+        if !entries.is_empty() && AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()).is_err() {
             let _ = DestroyMenu(menu);
-            return false;
+            return MenuAction::None;
+        }
+
+        if AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("Sair")).is_err() {
+            let _ = DestroyMenu(menu);
+            return MenuAction::None;
         }
 
         // Standard Win32 pattern so clicking outside the menu dismisses it cleanly.
@@ -1072,7 +1293,18 @@ fn show_exit_menu(owner: HWND, x: i32, y: i32) -> bool {
         let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
 
-        chosen.0 as usize == CMD_EXIT
+        let cmd = chosen.0 as usize;
+        if cmd == CMD_EXIT {
+            MenuAction::Exit
+        } else if cmd >= CMD_DEVICE_BASE {
+            let idx = cmd - CMD_DEVICE_BASE;
+            match entries.get(idx) {
+                Some((id, _, _)) => MenuAction::ToggleDevice(id.clone()),
+                None => MenuAction::None,
+            }
+        } else {
+            MenuAction::None
+        }
     }
 }
 
@@ -1099,8 +1331,9 @@ fn is_relevant_setting_change(lparam: LPARAM) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device_prefs::Prefs;
     use crate::model::{BatteryReading, BatteryState::*, DeviceId, DeviceKind};
-    use crate::readers::{all_devices, ReaderMsg};
+    use crate::readers::ReaderMsg;
     use crate::strip_text::Tone;
     use std::time::SystemTime;
 
@@ -1110,6 +1343,32 @@ mod tests {
 
     fn mouse_id() -> DeviceId {
         DeviceId::new("hid:rapoo:24AE:1413")
+    }
+
+    fn sample_devices() -> Vec<DeviceInfo> {
+        vec![
+            DeviceInfo {
+                id: headset_id(),
+                kind: DeviceKind::Headset,
+                name: "Fone".to_string(),
+                model: "MCHOSE V9 PRO".to_string(),
+            },
+            DeviceInfo {
+                id: mouse_id(),
+                kind: DeviceKind::Mouse,
+                name: "Mouse".to_string(),
+                model: "Rapoo".to_string(),
+            },
+        ]
+    }
+
+    fn dev(id: &str, kind: DeviceKind, name: &str) -> DeviceInfo {
+        DeviceInfo {
+            id: DeviceId::new(id),
+            kind,
+            name: name.to_string(),
+            model: String::new(),
+        }
     }
 
     fn r(d: DeviceId, p: Option<u8>, s: BatteryState) -> BatteryReading {
@@ -1123,7 +1382,7 @@ mod tests {
 
     #[test]
     fn apply_reports_change_only_when_display_changes() {
-        let mut s = State::new(all_devices());
+        let mut s = State::new(sample_devices());
         assert!(s.apply(r(headset_id(), Some(30), Discharging)));
         assert!(!s.apply(r(headset_id(), Some(30), Discharging)));
         assert!(s.apply(r(headset_id(), None, Sleeping))); // dims, keeps 30%
@@ -1133,36 +1392,16 @@ mod tests {
 
     #[test]
     fn items_follow_display_order() {
-        let s = State::new(all_devices());
+        let s = State::new(sample_devices());
         assert_eq!(s.items().len(), 2);
         assert_eq!(s.items()[0].kind, DeviceKind::Headset);
         assert_eq!(s.items()[1].text, "—");
 
         let mut dyn_state = State::new(Vec::new());
-        let other = DeviceInfo {
-            id: DeviceId::new("bt:other"),
-            kind: DeviceKind::Other,
-            name: "z".to_string(),
-            model: String::new(),
-        };
-        let mouse_b = DeviceInfo {
-            id: DeviceId::new("hid:rapoo:24AE:0002"),
-            kind: DeviceKind::Mouse,
-            name: "b".to_string(),
-            model: String::new(),
-        };
-        let headset_a = DeviceInfo {
-            id: DeviceId::new("hid:mchose:291D:0001"),
-            kind: DeviceKind::Headset,
-            name: "a".to_string(),
-            model: String::new(),
-        };
-        let mouse_a2 = DeviceInfo {
-            id: DeviceId::new("hid:rapoo:24AE:0001"),
-            kind: DeviceKind::Mouse,
-            name: "A2".to_string(),
-            model: String::new(),
-        };
+        let other = dev("bt:other", DeviceKind::Other, "z");
+        let mouse_b = dev("hid:rapoo:24AE:0002", DeviceKind::Mouse, "b");
+        let headset_a = dev("hid:mchose:291D:0001", DeviceKind::Headset, "a");
+        let mouse_a2 = dev("hid:rapoo:24AE:0001", DeviceKind::Mouse, "A2");
 
         assert!(dyn_state.apply_msg(ReaderMsg::Seen(other)));
         assert!(dyn_state.apply_msg(ReaderMsg::Seen(mouse_b)));
@@ -1188,8 +1427,136 @@ mod tests {
     }
 
     #[test]
+    fn state_items_omits_hidden_devices_and_keeps_order() {
+        let headset = dev("hid:mchose:291D:0001", DeviceKind::Headset, "Headset");
+        let mouse_a = dev("hid:rapoo:24AE:0001", DeviceKind::Mouse, "Alpha");
+        let mouse_b = dev("hid:rapoo:24AE:0002", DeviceKind::Mouse, "Beta");
+        let kb = dev("bt:kb", DeviceKind::Keyboard, "Key");
+
+        let mut s = State::new(vec![kb.clone(), mouse_b.clone(), headset.clone(), mouse_a.clone()]);
+        s.apply(r(headset.id.clone(), Some(80), Discharging));
+        s.apply(r(mouse_a.id.clone(), Some(50), Discharging));
+        s.apply(r(mouse_b.id.clone(), Some(60), Discharging));
+        s.apply(r(kb.id.clone(), Some(90), Discharging));
+
+        assert!(s.set_hidden(&headset.id, true));
+        assert!(s.set_hidden(&mouse_a.id, true));
+
+        let items = s.items();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].kind, DeviceKind::Mouse);
+        assert_eq!(items[0].text, "60%");
+        assert_eq!(items[1].kind, DeviceKind::Keyboard);
+        assert_eq!(items[1].text, "90%");
+        assert_eq!(s.tray_items().len(), 2);
+        assert_eq!(s.tray_items()[0].0.id, mouse_b.id);
+        assert_eq!(s.tray_items()[1].0.id, kb.id);
+
+        // Hidden devices still record battery readings silently and display them once shown again.
+        assert!(!s.apply(r(headset.id.clone(), Some(42), Charging)));
+        assert!(s.set_hidden(&headset.id, false));
+        let restored = s.items();
+        assert_eq!(restored.len(), 3);
+        assert_eq!(restored[0].kind, DeviceKind::Headset);
+        assert_eq!(restored[0].text, "42%");
+        assert!(restored[0].charging);
+
+        // Hiding every device leaves empty visible items and empty tooltip.
+        s.set_hidden(&headset.id, true);
+        s.set_hidden(&mouse_b.id, true);
+        s.set_hidden(&kb.id, true);
+        assert!(s.items().is_empty());
+        assert!(s.tray_items().is_empty());
+        assert!(s.combined_tooltip().is_empty());
+    }
+
+    #[test]
+    fn state_from_prefs_loads_known_as_dash_and_respects_hidden() {
+        let mut prefs = Prefs::default();
+        prefs.remember(&dev("hid:mchose:291D:385D", DeviceKind::Headset, "MCHOSE V9 PRO"));
+        prefs.remember(&dev("hid:rapoo:24AE:1413", DeviceKind::Mouse, "Rapoo VT7"));
+        prefs.set_hidden(&mouse_id(), true);
+
+        let s = State::from_prefs(&prefs);
+        let items = s.items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, DeviceKind::Headset);
+        assert_eq!(items[0].text, "—");
+        assert_eq!(items[0].tone, Tone::Dimmed);
+        assert!(s.is_hidden(&mouse_id()));
+    }
+
+    #[test]
+    fn menu_items_returns_all_known_in_display_order_with_shown_flag() {
+        let mut prefs = Prefs::default();
+        let other = dev("bt:other", DeviceKind::Other, "Gamepad");
+        let mouse_b = dev("hid:rapoo:24AE:0002", DeviceKind::Mouse, "Beta");
+        let headset = dev("hid:mchose:291D:385D", DeviceKind::Headset, "Fone");
+        let mouse_a = dev("hid:rapoo:24AE:0001", DeviceKind::Mouse, "alpha");
+
+        prefs.remember(&other);
+        prefs.remember(&mouse_b);
+        prefs.remember(&headset);
+        prefs.remember(&mouse_a);
+        prefs.set_hidden(&mouse_a.id, true);
+        prefs.set_hidden(&other.id, true);
+
+        let mut state = State::from_prefs(&prefs);
+        // Live Seen updates name in state and is reflected in menu_items.
+        let mut renamed_headset = headset.clone();
+        renamed_headset.name = "MCHOSE V9 PRO".to_string();
+        state.apply_msg(ReaderMsg::Seen(renamed_headset));
+
+        let entries = menu_items(&state, &prefs);
+        assert_eq!(
+            entries,
+            vec![
+                (headset.id, "MCHOSE V9 PRO".to_string(), true),
+                (mouse_a.id, "alpha".to_string(), false),
+                (mouse_b.id, "Beta".to_string(), true),
+                (other.id, "Gamepad".to_string(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn escape_menu_label_doubles_ampersands() {
+        assert_eq!(escape_menu_label("B&O Beoplay"), "B&&O Beoplay");
+        assert_eq!(escape_menu_label("Rapoo VT7"), "Rapoo VT7");
+    }
+
+    #[test]
+    fn six_or_more_devices_fall_back_cleanly_via_choose_mode() {
+        let devices = vec![
+            dev("hid:mchose:291D:0001", DeviceKind::Headset, "Headset 1"),
+            dev("hid:rapoo:24AE:0001", DeviceKind::Mouse, "Mouse 1"),
+            dev("hid:rapoo:24AE:0002", DeviceKind::Mouse, "Mouse 2"),
+            dev("bt:kb1", DeviceKind::Keyboard, "Keyboard 1"),
+            dev("bt:other1", DeviceKind::Other, "Controller 1"),
+            dev("bt:other2", DeviceKind::Other, "Controller 2"),
+        ];
+        let mut s = State::new(devices.clone());
+        for (i, d) in devices.iter().enumerate() {
+            s.apply(r(d.id.clone(), Some(50 + i as u8 * 5), Discharging));
+        }
+
+        assert_eq!(s.items().len(), 6);
+        assert_eq!(s.tray_items().len(), 6);
+
+        // Simulate 6-item full and compact widths against a 1920px taskbar with centered icons.
+        let full_w = 6 * 65; // 390 px
+        let compact_w = 6 * 40; // 240 px
+        // Plenty of room -> Full.
+        assert_eq!(geometry::choose_mode(1000, 1680, full_w, compact_w, 96), StripMode::Full);
+        // Tight room -> Compact.
+        assert_eq!(geometry::choose_mode(1350, 1680, full_w, compact_w, 96), StripMode::Compact);
+        // Very tight room -> Fallback.
+        assert_eq!(geometry::choose_mode(1500, 1680, full_w, compact_w, 96), StripMode::Fallback);
+    }
+
+    #[test]
     fn tooltip_text() {
-        let mut s = State::new(all_devices());
+        let mut s = State::new(sample_devices());
         s.apply(r(headset_id(), Some(30), Discharging));
         assert_eq!(
             s.tooltip_for(0),
@@ -1199,7 +1566,7 @@ mod tests {
 
     #[test]
     fn tooltip_covers_all_states_and_missing_percent() {
-        let mut s = State::new(all_devices());
+        let mut s = State::new(sample_devices());
         assert_eq!(s.tooltip_for(1), "Mouse · Rapoo · — · desconhecido");
 
         s.apply(r(headset_id(), Some(50), Charging));
@@ -1220,13 +1587,13 @@ mod tests {
 
     #[test]
     fn unknown_device_id_is_ignored() {
-        let mut s = State::new(all_devices());
+        let mut s = State::new(sample_devices());
         assert!(!s.apply(r(DeviceId::new("other"), Some(50), Discharging)));
     }
 
     #[test]
     fn combined_tooltip_and_tray_items_match_state() {
-        let mut s = State::new(all_devices());
+        let mut s = State::new(sample_devices());
         s.apply(r(headset_id(), Some(90), Discharging));
         assert_eq!(
             s.combined_tooltip(),
@@ -1285,5 +1652,44 @@ mod tests {
         let c3 = t.complete(gen3, Some(1150));
         assert_eq!(c3, UiaCompletion { accepted: true, rerun: false });
         assert_eq!(t.effective_free_left(tb, 96), 1150);
+    }
+
+    #[test]
+    fn runtime_drain_readings_persists_seen_devices_to_devices_txt() {
+        let dir = std::env::temp_dir().join(format!(
+            "barhub-app-prefs-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (tx, rx) = mpsc::channel();
+        let mut rt = AppRuntime::new(HWND::default(), Prefs::default(), rx, dir.clone());
+
+        let headset = dev("hid:mchose:291D:385D", DeviceKind::Headset, "MCHOSE V9 PRO");
+        let mouse = dev("hid:rapoo:24AE:1413", DeviceKind::Mouse, "Rapoo VT7");
+
+        tx.send(ReaderMsg::Seen(headset.clone())).unwrap();
+        tx.send(ReaderMsg::Seen(mouse.clone())).unwrap();
+        tx.send(ReaderMsg::Reading(r(mouse.id.clone(), Some(93), Discharging)))
+            .unwrap();
+
+        assert!(rt.drain_readings());
+
+        let prefs_file = dir.join("devices.txt");
+        assert!(prefs_file.exists(), "devices.txt should be created on Seen");
+
+        let reloaded = Prefs::load(&dir);
+        assert_eq!(reloaded.known.len(), 2);
+        assert_eq!(reloaded.known[0].id, headset.id);
+        assert_eq!(reloaded.known[1].id, mouse.id);
+        assert!(!reloaded.is_hidden(&mouse.id));
+
+        // Verify startup reload populates State with known devices as "—".
+        let next_state = State::from_prefs(&reloaded);
+        assert_eq!(next_state.items().len(), 2);
+        assert_eq!(next_state.items()[0].text, "—");
+        assert_eq!(next_state.items()[1].text, "—");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
