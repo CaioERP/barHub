@@ -24,7 +24,7 @@ Strip window:
 - `WS_CHILD | WS_EX_LAYERED` fails when the exe has no Win8+ manifest. `StripWindow` then falls back to a popup and calls `SetParent`. M1 Task 10 should embed a manifest.
 
 Fallback tray:
-- Icons and the one-time pin-hint balloon work: `docs/img/m1-tray.png`.
+- Icons and the one-time pin-hint balloon work (checked live; screenshot removed).
 - A second run with the same state dir showed no balloon.
 
 ## MCHOSE V9 PRO headset: 291D:385D

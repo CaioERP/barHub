@@ -2,6 +2,9 @@
 name = "barhub"
 version = "0.1.0"
 edition = "2021"
+description = "Lightweight Windows 11 taskbar app: wireless accessory batteries next to the tray, plus a quick-settings panel"
+license = "MIT"
+repository = "https://github.com/CaioERP/barHub"
 
 [lib]
 path = "src/lib.rs"
