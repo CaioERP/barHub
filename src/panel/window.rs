@@ -40,7 +40,15 @@ use crate::taskbar::theme::Theme;
 pub const WM_APP_PANEL_ACTION: u32 = WM_APP + 5;
 
 /// Posted to `owner` when the panel loses focus or Esc is pressed; the owner closes the panel.
+///
+/// `wparam` is [`PANEL_CLOSE_ESC`] for Esc or [`PANEL_CLOSE_DEACTIVATE`] for deactivation.
 pub const WM_APP_PANEL_CLOSED: u32 = WM_APP + 6;
+
+/// `WM_APP_PANEL_CLOSED` `wparam` value when the user pressed Esc.
+pub const PANEL_CLOSE_ESC: usize = 0;
+
+/// `WM_APP_PANEL_CLOSED` `wparam` value when the panel lost activation (`WA_INACTIVE`).
+pub const PANEL_CLOSE_DEACTIVATE: usize = 1;
 
 const CLASS_NAME: PCWSTR = w!("barHubPanel");
 
@@ -104,13 +112,18 @@ impl PanelState {
         }
     }
 
-    fn post_closed_once(&mut self) {
+    fn post_closed_once(&mut self, reason: usize) {
         if self.close_posted {
             return;
         }
         self.close_posted = true;
         unsafe {
-            let _ = PostMessageW(Some(self.owner), WM_APP_PANEL_CLOSED, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(
+                Some(self.owner),
+                WM_APP_PANEL_CLOSED,
+                WPARAM(reason),
+                LPARAM(0),
+            );
         }
     }
 }
@@ -536,7 +549,7 @@ unsafe extern "system" fn panel_wnd_proc(
             let vk = (wparam.0 & 0xFFFF) as u16;
             if vk == VK_ESCAPE.0 {
                 if let Ok(mut st) = cell.try_borrow_mut() {
-                    st.post_closed_once();
+                    st.post_closed_once(PANEL_CLOSE_ESC);
                 }
                 return LRESULT(0);
             }
@@ -573,7 +586,7 @@ unsafe extern "system" fn panel_wnd_proc(
             if state_flag == WA_INACTIVE {
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     if st.armed {
-                        st.post_closed_once();
+                        st.post_closed_once(PANEL_CLOSE_DEACTIVATE);
                     }
                 }
             }
@@ -752,8 +765,8 @@ mod tests {
         assert!(unsafe { IsWindow(Some(hwnd)).as_bool() });
         let msgs = drain_owner_messages(owner);
         assert!(
-            msgs.iter().any(|(m, _)| *m == WM_APP_PANEL_CLOSED),
-            "expected WM_APP_PANEL_CLOSED after Esc, got {msgs:?}"
+            msgs.contains(&(WM_APP_PANEL_CLOSED, PANEL_CLOSE_ESC)),
+            "expected WM_APP_PANEL_CLOSED(ESC) after Esc, got {msgs:?}"
         );
 
         panel.close();
@@ -780,8 +793,8 @@ mod tests {
         }
         let msgs = drain_owner_messages(owner);
         assert!(
-            msgs.iter().any(|(m, _)| *m == WM_APP_PANEL_CLOSED),
-            "expected WM_APP_PANEL_CLOSED after WA_INACTIVE, got {msgs:?}"
+            msgs.contains(&(WM_APP_PANEL_CLOSED, PANEL_CLOSE_DEACTIVATE)),
+            "expected WM_APP_PANEL_CLOSED(DEACTIVATE) after WA_INACTIVE, got {msgs:?}"
         );
         light_panel.close();
         assert!(!unsafe { IsWindow(Some(light_hwnd)).as_bool() });

@@ -8,35 +8,54 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 use windows::core::{w, Error, PCWSTR, Result};
 use windows::Win32::Devices::HumanInterfaceDevice::GUID_DEVINTERFACE_HID;
-use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+    WPARAM,
+};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, GetParent, GetWindowLongPtrW, GetWindowLongW,
-    IsWindow, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterDeviceNotificationW,
-    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu,
-    TranslateMessage, UnregisterClassW, UnregisterDeviceNotification, DBT_DEVICEARRIVAL,
-    DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_WINDOW_HANDLE,
-    DEV_BROADCAST_DEVICEINTERFACE_W, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, GWLP_USERDATA,
-    GWL_STYLE, HDEVNOTIFY, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, OBJID_WINDOW,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WM_APP,
-    WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CHILD,
-    WS_OVERLAPPED,
+    GetWindowRect, IsWindow, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterDeviceNotificationW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, UnregisterClassW,
+    UnregisterDeviceNotification, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE,
+    DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W,
+    EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, GWLP_USERDATA, GWL_STYLE, HDEVNOTIFY, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, OBJID_WINDOW, SW_SHOWNORMAL, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP,
+    WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_OVERLAPPED,
 };
 
 use crate::device_prefs::{self, Prefs};
 use crate::fallback_tray::{FallbackTray, WM_APP_TRAY};
 use crate::logging;
 use crate::model::{self, BatteryReading, BatteryState, DeviceId, DeviceInfo};
+use crate::panel::model::{
+    self as panel_model, MediaView, PanelAction, PanelModel, SystemView, TileId,
+};
+use crate::panel::window::{
+    PanelWindow, PANEL_CLOSE_DEACTIVATE, WM_APP_PANEL_ACTION, WM_APP_PANEL_CLOSED,
+};
 use crate::readers::{self, ReaderCtx, ReaderMsg, RescanSignal};
+use crate::services::audio::{self, CycleResult, MicWatch};
+use crate::services::awake::KeepAwake;
+use crate::services::media::{MediaCommand, MediaService};
+use crate::services::notify;
+use crate::services::pomodoro::Pomodoro;
+use crate::services::system::SystemSampler;
+use crate::services::{WM_APP_MEDIA, WM_APP_MIC, WM_APP_SYSTEM};
 use crate::single_instance;
 use crate::strip_text::{self, StripItem};
 use crate::taskbar::free_space;
@@ -59,15 +78,22 @@ const FREE_SPACE_NONE: isize = i32::MIN as isize;
 const MAIN_CLASS_NAME: PCWSTR = w!("barHubMain");
 const TIMER_RELAYOUT: usize = 1;
 const TIMER_TASKBAR_RETRY: usize = 2;
+const TIMER_POMODORO_TICK: usize = 3;
+const TIMER_POMODORO_END: usize = 4;
 const RELAYOUT_DEBOUNCE_MS: u32 = 500;
 const RELAYOUT_RETRY_BUSY_MS: u32 = 200;
 const TASKBAR_RETRY_MS: u32 = 5_000;
+const POMODORO_TICK_MS: u32 = 1_000;
+const SYSTEM_SAMPLE_PERIOD: Duration = Duration::from_secs(1);
+const DEACTIVATE_REOPEN_GUARD: Duration = Duration::from_millis(300);
+const USER_TIMER_MAX_MS: u128 = 0x7FFF_FFFF;
 const CMD_EXIT: usize = 1001;
 const CMD_DEVICE_BASE: usize = 2000;
 
 // Shared window handles accessed by the WinEventHook callback on the UI thread.
 static OWNER_HWND: AtomicIsize = AtomicIsize::new(0);
 static STRIP_HWND: AtomicIsize = AtomicIsize::new(0);
+static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// Pure UI-facing state tracking known devices, hidden flags, and their latest merged battery reading.
 pub struct State {
@@ -227,6 +253,39 @@ impl State {
             })
             .collect()
     }
+
+    /// Return all known devices (both visible and hidden) with their latest merged readings.
+    pub fn all_devices(&self) -> Vec<(DeviceInfo, Option<BatteryReading>)> {
+        self.devices.values().cloned().collect()
+    }
+}
+
+/// Pure click guard: ignore an open request arriving within 300 ms after the panel
+/// closed through deactivation (so clicking the bar while open closes instead of reopening).
+pub(crate) fn should_open(now: Instant, last_closed_by_deactivate: Option<Instant>) -> bool {
+    match last_closed_by_deactivate {
+        None => true,
+        Some(closed_at) => now.saturating_duration_since(closed_at) >= DEACTIVATE_REOPEN_GUARD,
+    }
+}
+
+/// Build the pure [`PanelModel`] from app state (including devices hidden from the bar)
+/// and the live service snapshots.
+pub(crate) fn build_panel_model(
+    state: &State,
+    mic_muted: Option<bool>,
+    output_name: Option<&str>,
+    pomodoro_left: Option<Duration>,
+    awake: bool,
+    media: Option<MediaView>,
+    system: SystemView,
+) -> PanelModel {
+    PanelModel {
+        tiles: panel_model::tiles(mic_muted, output_name, pomodoro_left, awake),
+        batteries: panel_model::battery_rows(&state.all_devices()),
+        media,
+        system,
+    }
 }
 
 /// Pure right-click popup menu model: all known devices in `model::display_order`,
@@ -372,6 +431,26 @@ struct RenderedSnapshot {
     tooltip: String,
 }
 
+/// Live panel window and panel-scoped background services.
+///
+/// Created on panel open and dropped on close so D2D/DWrite, WinRT GSMTC,
+/// PDH system sampling, and Core Audio callbacks consume zero resources while closed.
+struct PanelSession {
+    // Keep `window` first so the popup closes visually before service threads join on drop.
+    window: PanelWindow,
+    media: MediaService,
+    system: SystemSampler,
+    _mic_watch: Option<MicWatch>,
+    mic_muted: Option<bool>,
+    output_name: Option<String>,
+}
+
+/// Follow-up work executed after releasing the `RefCell<AppRuntime>` borrow.
+enum PostPanelAction {
+    None,
+    LaunchScreenClip,
+}
+
 struct AppRuntime {
     owner: HWND,
     prefs: Prefs,
@@ -385,6 +464,10 @@ struct AppRuntime {
     last_mode: Option<LayoutMode>,
     last_rendered: Option<RenderedSnapshot>,
     taskbar_missing: bool,
+    panel: Option<PanelSession>,
+    last_closed_by_deactivate: Option<Instant>,
+    pomodoro: Pomodoro,
+    awake: KeepAwake,
 }
 
 impl AppRuntime {
@@ -408,6 +491,10 @@ impl AppRuntime {
             last_mode: None,
             last_rendered: None,
             taskbar_missing: false,
+            panel: None,
+            last_closed_by_deactivate: None,
+            pomodoro: Pomodoro::default(),
+            awake: KeepAwake::default(),
         }
     }
 
@@ -449,6 +536,7 @@ impl AppRuntime {
     }
 
     fn on_taskbar_created(&mut self) {
+        self.close_panel(false);
         self.drop_strip();
         self.uia.invalidate();
         self.last_taskbar_hwnd = None;
@@ -472,9 +560,295 @@ impl AppRuntime {
     }
 
     fn shutdown_ui(&mut self) {
+        self.close_panel(false);
+        self.kill_timer(TIMER_POMODORO_END);
+        self.awake.set(false);
+        notify::clear(self.owner);
         self.tray.hide();
         self.drop_strip();
         self.last_rendered = None;
+    }
+
+    fn kill_timer(&self, id: usize) {
+        if !self.owner.is_invalid() {
+            unsafe {
+                let _ = KillTimer(Some(self.owner), id);
+            }
+        }
+    }
+
+    fn start_pomodoro_tick_timer(&self) {
+        if !self.owner.is_invalid() {
+            unsafe {
+                let _ = SetTimer(Some(self.owner), TIMER_POMODORO_TICK, POMODORO_TICK_MS, None);
+            }
+        }
+    }
+
+    fn schedule_pomodoro_end(&self, remaining: Duration) {
+        if self.owner.is_invalid() {
+            return;
+        }
+        // Add a small slack so timer granularity doesn't wake slightly before the deadline.
+        let ms = remaining
+            .as_millis()
+            .saturating_add(50)
+            .clamp(50, USER_TIMER_MAX_MS) as u32;
+        unsafe {
+            let _ = SetTimer(Some(self.owner), TIMER_POMODORO_END, ms, None);
+        }
+    }
+
+    fn check_pomodoro_finished(&mut self, now: Instant, reschedule_if_running: bool) -> bool {
+        if self.pomodoro.take_finished(now) {
+            self.kill_timer(TIMER_POMODORO_END);
+            self.kill_timer(TIMER_POMODORO_TICK);
+            log::info!("Pomodoro finished; showing balloon notification");
+            notify::balloon(self.owner, "Pomodoro", "Tempo! Faça uma pausa.");
+            return true;
+        }
+        if let Some(left) = self.pomodoro.remaining(now) {
+            if reschedule_if_running {
+                self.schedule_pomodoro_end(left);
+            }
+        } else {
+            self.kill_timer(TIMER_POMODORO_END);
+            self.kill_timer(TIMER_POMODORO_TICK);
+        }
+        false
+    }
+
+    fn toggle_panel(&mut self) {
+        if self.panel.is_some() {
+            self.close_panel(false);
+            return;
+        }
+        let now = Instant::now();
+        if !should_open(now, self.last_closed_by_deactivate) {
+            log::debug!("Ignoring panel open click within deactivate guard window");
+            return;
+        }
+        self.open_panel(now);
+    }
+
+    fn open_panel(&mut self, now: Instant) {
+        self.last_closed_by_deactivate = None;
+        let _ = self.check_pomodoro_finished(now, false);
+
+        let mic_muted = audio::mic_muted();
+        let output_name = audio::default_output().map(|(_, name)| name);
+        let media = MediaService::start(self.owner, WM_APP_MEDIA);
+        let system = SystemSampler::start(self.owner, WM_APP_SYSTEM, SYSTEM_SAMPLE_PERIOD);
+        let mic_watch = MicWatch::start(self.owner, WM_APP_MIC);
+
+        let model = build_panel_model(
+            &self.state,
+            mic_muted,
+            output_name.as_deref(),
+            self.pomodoro.remaining(now),
+            self.awake.is_on(),
+            media.snapshot(),
+            system.snapshot(),
+        );
+
+        let (anchor_right, taskbar_top, dpi) = self.panel_anchor();
+        let theme = theme::current_theme();
+
+        match PanelWindow::open(self.owner, anchor_right, taskbar_top, &model, theme, dpi) {
+            Ok(window) => {
+                PANEL_HWND.store(window.hwnd().0 as isize, Ordering::Relaxed);
+                self.panel = Some(PanelSession {
+                    window,
+                    media,
+                    system,
+                    _mic_watch: mic_watch,
+                    mic_muted,
+                    output_name,
+                });
+                if self.pomodoro.remaining(now).is_some() {
+                    self.start_pomodoro_tick_timer();
+                }
+                log::info!(
+                    "Panel opened (anchor_right={anchor_right}, taskbar_top={taskbar_top}, dpi={dpi}, theme={theme:?})"
+                );
+            }
+            Err(e) => {
+                log::error!("PanelWindow::open failed: {e}");
+                // `media`, `system`, and `mic_watch` drop here and clean up cleanly.
+            }
+        }
+    }
+
+    fn close_panel(&mut self, by_deactivate: bool) {
+        let Some(session) = self.panel.take() else {
+            return;
+        };
+        PANEL_HWND.store(0, Ordering::Relaxed);
+        self.kill_timer(TIMER_POMODORO_TICK);
+        // Drop the window and join panel services BEFORE stamping `last_closed_by_deactivate`,
+        // so a click queued while services are joining (e.g. cold PDH init) still falls inside
+        // the 300 ms guard window once the UI loop resumes.
+        drop(session);
+        self.last_closed_by_deactivate = if by_deactivate {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        log::info!("Panel closed (by_deactivate={by_deactivate})");
+    }
+
+    fn refresh_panel(&mut self) {
+        let Some(session) = self.panel.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let model = build_panel_model(
+            &self.state,
+            session.mic_muted,
+            session.output_name.as_deref(),
+            self.pomodoro.remaining(now),
+            self.awake.is_on(),
+            session.media.snapshot(),
+            session.system.snapshot(),
+        );
+        session.window.update(&model);
+    }
+
+    fn on_mic_changed(&mut self) {
+        let Some(session) = self.panel.as_mut() else {
+            return;
+        };
+        session.mic_muted = audio::mic_muted();
+        self.refresh_panel();
+    }
+
+    fn on_pomodoro_tick(&mut self) {
+        let now = Instant::now();
+        let _ = self.check_pomodoro_finished(now, false);
+        self.refresh_panel();
+    }
+
+    fn on_pomodoro_end(&mut self) {
+        let now = Instant::now();
+        let _ = self.check_pomodoro_finished(now, true);
+        self.refresh_panel();
+    }
+
+    fn handle_panel_action(&mut self, action: PanelAction) -> PostPanelAction {
+        match action {
+            PanelAction::Tile(TileId::Mic) => {
+                let Some(session) = self.panel.as_mut() else {
+                    return PostPanelAction::None;
+                };
+                if let Some(muted) = session.mic_muted {
+                    if let Err(e) = audio::set_mic_muted(!muted) {
+                        log::warn!("Failed to toggle microphone mute: {e}");
+                    }
+                    session.mic_muted = audio::mic_muted();
+                    self.refresh_panel();
+                }
+                PostPanelAction::None
+            }
+            PanelAction::Tile(TileId::Output) => {
+                if self.panel.is_none() {
+                    return PostPanelAction::None;
+                }
+                match audio::cycle_output() {
+                    CycleResult::Switched(name) => {
+                        log::info!("Switched default audio output to {name}");
+                        if let Some(session) = self.panel.as_mut() {
+                            session.output_name = Some(name);
+                        }
+                        self.refresh_panel();
+                    }
+                    CycleResult::Unchanged => {}
+                    CycleResult::OpenedSettings => {
+                        log::info!("Audio output switch unavailable; opened ms-settings:sound");
+                    }
+                }
+                PostPanelAction::None
+            }
+            PanelAction::Tile(TileId::Pomodoro) => {
+                let now = Instant::now();
+                self.pomodoro.toggle(now);
+                if let Some(rem) = self.pomodoro.remaining(now) {
+                    log::info!("Pomodoro started ({} s)", rem.as_secs());
+                    self.schedule_pomodoro_end(rem);
+                    if self.panel.is_some() {
+                        self.start_pomodoro_tick_timer();
+                    }
+                } else {
+                    log::info!("Pomodoro cancelled");
+                    self.kill_timer(TIMER_POMODORO_END);
+                    self.kill_timer(TIMER_POMODORO_TICK);
+                }
+                self.refresh_panel();
+                PostPanelAction::None
+            }
+            PanelAction::Tile(TileId::Awake) => {
+                let next = !self.awake.is_on();
+                self.awake.set(next);
+                log::info!("Keep-awake -> {}", self.awake.is_on());
+                self.refresh_panel();
+                PostPanelAction::None
+            }
+            PanelAction::Tile(TileId::Capture) => {
+                self.close_panel(false);
+                PostPanelAction::LaunchScreenClip
+            }
+            PanelAction::MediaPrev => {
+                if let Some(session) = self.panel.as_ref() {
+                    session.media.send(MediaCommand::Prev);
+                }
+                PostPanelAction::None
+            }
+            PanelAction::MediaPlayPause => {
+                if let Some(session) = self.panel.as_ref() {
+                    session.media.send(MediaCommand::PlayPause);
+                }
+                PostPanelAction::None
+            }
+            PanelAction::MediaNext => {
+                if let Some(session) = self.panel.as_ref() {
+                    session.media.send(MediaCommand::Next);
+                }
+                PostPanelAction::None
+            }
+            PanelAction::Close => {
+                self.close_panel(false);
+                PostPanelAction::None
+            }
+        }
+    }
+
+    fn panel_anchor(&self) -> (i32, i32, u32) {
+        if let Some(tb) = locate::find_taskbar() {
+            let strip_visible = matches!(
+                self.last_mode,
+                Some(LayoutMode::Strip(StripMode::Full | StripMode::Compact))
+            );
+            let anchor_right = if strip_visible {
+                self.strip
+                    .as_ref()
+                    .and_then(|s| {
+                        let mut rect = RECT::default();
+                        unsafe { GetWindowRect(s.hwnd(), &mut rect) }.ok()?;
+                        (rect.right > rect.left).then_some(rect.right)
+                    })
+                    .unwrap_or_else(|| tb.tray_left_screen() - geometry::scale(2, tb.dpi))
+            } else {
+                // In fallback/plain tray mode, align over the right side of the notification area.
+                tb.taskbar.right - geometry::scale(12, tb.dpi)
+            };
+            return (anchor_right, tb.taskbar.top, tb.dpi);
+        }
+
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            (pt.x, pt.y, 96)
+        } else {
+            (1900, 1032, 96)
+        }
     }
 
     fn relayout(&mut self, refresh_uia: bool) {
@@ -788,6 +1162,18 @@ impl SendHwnd {
     }
 }
 
+/// RAII guard balancing `CoInitializeEx(COINIT_APARTMENTTHREADED)` with `CoUninitialize`.
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Balances a successful `CoInitializeEx` on this thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 /// Run the barHub application on the current thread until the user chooses `Sair`.
 pub fn run() -> Result<()> {
     let Some(_instance_guard) = single_instance::acquire() else {
@@ -807,6 +1193,19 @@ pub fn run() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+
+    // Initialize STA COM on the UI thread for Core Audio (`services::audio`) and Shell calls.
+    // Declared before window/runtime setup so all COM objects drop before `CoUninitialize`.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let _com_guard = if hr == S_OK || hr == S_FALSE {
+        ComGuard(true)
+    } else if hr == RPC_E_CHANGED_MODE {
+        log::warn!("COM already initialized on UI thread with a different apartment model");
+        ComGuard(false)
+    } else {
+        log::warn!("CoInitializeEx(COINIT_APARTMENTTHREADED) failed: {hr:?}");
+        ComGuard(false)
+    };
 
     let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None)? }.0);
     register_main_class(hinstance)?;
@@ -894,10 +1293,13 @@ pub fn run() -> Result<()> {
     unsafe {
         let _ = KillTimer(Some(owner), TIMER_RELAYOUT);
         let _ = KillTimer(Some(owner), TIMER_TASKBAR_RETRY);
+        let _ = KillTimer(Some(owner), TIMER_POMODORO_TICK);
+        let _ = KillTimer(Some(owner), TIMER_POMODORO_END);
         SetWindowLongPtrW(owner, GWLP_USERDATA, 0);
     }
     OWNER_HWND.store(0, Ordering::Relaxed);
     STRIP_HWND.store(0, Ordering::Relaxed);
+    PANEL_HWND.store(0, Ordering::Relaxed);
 
     // Drop WindowContext (and its StripWindow / FallbackTray) before destroying the owner window.
     {
@@ -1027,8 +1429,12 @@ unsafe extern "system" fn win_event_proc(
             return;
         }
         let strip_raw = STRIP_HWND.load(Ordering::Relaxed);
+        let panel_raw = PANEL_HWND.load(Ordering::Relaxed);
         let hwnd_raw = hwnd.0 as isize;
-        if hwnd_raw == owner_raw || (strip_raw != 0 && hwnd_raw == strip_raw) {
+        if hwnd_raw == owner_raw
+            || (strip_raw != 0 && hwnd_raw == strip_raw)
+            || (panel_raw != 0 && hwnd_raw == panel_raw)
+        {
             return;
         }
 
@@ -1095,6 +1501,7 @@ fn handle_main_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> 
                 if rt.drain_readings() {
                     rt.relayout(false);
                 }
+                rt.refresh_panel();
             } else {
                 // Re-entrant delivery while popup menu is active; retry shortly.
                 schedule_relayout(hwnd, RELAYOUT_RETRY_BUSY_MS);
@@ -1112,22 +1519,85 @@ fn handle_main_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> 
             }
             LRESULT(0)
         }
-        WM_TIMER => {
-            if wparam.0 == TIMER_RELAYOUT {
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), TIMER_RELAYOUT);
-                }
+        WM_APP_MIC => {
+            if let Ok(mut rt) = ctx.runtime.try_borrow_mut() {
+                rt.on_mic_changed();
+            }
+            LRESULT(0)
+        }
+        WM_APP_MEDIA | WM_APP_SYSTEM => {
+            if let Ok(mut rt) = ctx.runtime.try_borrow_mut() {
+                rt.refresh_panel();
+            }
+            LRESULT(0)
+        }
+        WM_APP_PANEL_ACTION => {
+            let post = if let Some(action) = PanelAction::from_wparam(wparam.0) {
                 if let Ok(mut rt) = ctx.runtime.try_borrow_mut() {
-                    let _ = rt.drain_readings();
-                    rt.relayout(true);
+                    rt.handle_panel_action(action)
                 } else {
-                    schedule_relayout(hwnd, RELAYOUT_RETRY_BUSY_MS);
+                    PostPanelAction::None
                 }
-            } else if wparam.0 == TIMER_TASKBAR_RETRY {
-                if let Ok(mut rt) = ctx.runtime.try_borrow_mut() {
-                    let _ = rt.drain_readings();
-                    rt.relayout(true);
+            } else {
+                PostPanelAction::None
+            };
+            if matches!(post, PostPanelAction::LaunchScreenClip) {
+                launch_screen_clip();
+            }
+            LRESULT(0)
+        }
+        WM_APP_PANEL_CLOSED => {
+            if let Ok(mut rt) = ctx.runtime.try_borrow_mut() {
+                rt.close_panel(wparam.0 == PANEL_CLOSE_DEACTIVATE);
+            } else {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_APP_PANEL_CLOSED, wparam, lparam);
                 }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if notify::on_timer(hwnd, wparam.0) {
+                return LRESULT(0);
+            }
+            match wparam.0 {
+                TIMER_RELAYOUT => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_RELAYOUT);
+                    }
+                    if let Ok(mut rt) = ctx.runtime.try_borrow_mut() {
+                        let _ = rt.drain_readings();
+                        rt.relayout(true);
+                        rt.refresh_panel();
+                    } else {
+                        schedule_relayout(hwnd, RELAYOUT_RETRY_BUSY_MS);
+                    }
+                }
+                TIMER_TASKBAR_RETRY => {
+                    if let Ok(mut rt) = ctx.runtime.try_borrow_mut() {
+                        let _ = rt.drain_readings();
+                        rt.relayout(true);
+                        rt.refresh_panel();
+                    }
+                }
+                TIMER_POMODORO_TICK => {
+                    if let Ok(mut rt) = ctx.runtime.try_borrow_mut() {
+                        rt.on_pomodoro_tick();
+                    }
+                }
+                TIMER_POMODORO_END => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_POMODORO_END);
+                    }
+                    if let Ok(mut rt) = ctx.runtime.try_borrow_mut() {
+                        rt.on_pomodoro_end();
+                    } else {
+                        unsafe {
+                            let _ = SetTimer(Some(hwnd), TIMER_POMODORO_END, 100, None);
+                        }
+                    }
+                }
+                _ => {}
             }
             LRESULT(0)
         }
@@ -1151,7 +1621,9 @@ fn handle_main_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> 
         }
         WM_APP_STRIP_CLICK => {
             if wparam.0 == 0 {
-                log::info!("Left click on strip (panel arrives in M2)");
+                if let Ok(mut rt) = ctx.runtime.try_borrow_mut() {
+                    rt.toggle_panel();
+                }
             } else if wparam.0 == 1 {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -1163,10 +1635,9 @@ fn handle_main_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> 
             let event = (lparam.0 & 0xFFFF) as u32;
             match event {
                 WM_LBUTTONUP => {
-                    log::info!(
-                        "Left click on fallback tray icon {} (panel arrives in M2)",
-                        wparam.0
-                    );
+                    if let Ok(mut rt) = ctx.runtime.try_borrow_mut() {
+                        rt.toggle_panel();
+                    }
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
                     let mut pt = POINT::default();
@@ -1189,6 +1660,20 @@ fn handle_main_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> 
     }
 }
 
+fn launch_screen_clip() {
+    // SAFETY: Null-terminated static UTF-16 strings passed to `ShellExecuteW`.
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("ms-screenclip:"),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
 fn initiate_exit(ctx: &WindowContext, owner: HWND) {
     log::info!("Exit requested; shutting down barHub");
     ctx.stop.store(true, Ordering::Relaxed);
@@ -1199,6 +1684,8 @@ fn initiate_exit(ctx: &WindowContext, owner: HWND) {
     unsafe {
         let _ = KillTimer(Some(owner), TIMER_RELAYOUT);
         let _ = KillTimer(Some(owner), TIMER_TASKBAR_RETRY);
+        let _ = KillTimer(Some(owner), TIMER_POMODORO_TICK);
+        let _ = KillTimer(Some(owner), TIMER_POMODORO_END);
         PostQuitMessage(0);
     }
 }
@@ -1222,8 +1709,11 @@ fn escape_menu_label(label: &str) -> String {
 }
 
 fn handle_context_menu(ctx: &WindowContext, owner: HWND, x: i32, y: i32) {
-    let entries = match ctx.runtime.try_borrow() {
-        Ok(rt) => menu_items(&rt.state, &rt.prefs),
+    let entries = match ctx.runtime.try_borrow_mut() {
+        Ok(mut rt) => {
+            rt.close_panel(false);
+            menu_items(&rt.state, &rt.prefs)
+        }
         Err(_) => return,
     };
 
@@ -1684,5 +2174,159 @@ mod tests {
         assert_eq!(next_state.items()[1].text, "—");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn click_within_300ms_of_deactivate_close_does_not_reopen() {
+        let t0 = Instant::now();
+        // No prior deactivate close -> opens.
+        assert!(should_open(t0, None));
+        // Immediately, 100 ms, and 299 ms after deactivate close -> suppressed.
+        assert!(!should_open(t0, Some(t0)));
+        assert!(!should_open(t0 + Duration::from_millis(100), Some(t0)));
+        assert!(!should_open(t0 + Duration::from_millis(299), Some(t0)));
+        // At and after 300 ms -> allowed to open again.
+        assert!(should_open(t0 + Duration::from_millis(300), Some(t0)));
+        assert!(should_open(t0 + Duration::from_millis(500), Some(t0)));
+    }
+
+    #[test]
+    fn panel_model_includes_hidden_devices_in_display_order() {
+        let headset = DeviceInfo {
+            id: headset_id(),
+            kind: DeviceKind::Headset,
+            name: "Fone".to_string(),
+            model: "MCHOSE V9 PRO".to_string(),
+        };
+        let mouse = DeviceInfo {
+            id: mouse_id(),
+            kind: DeviceKind::Mouse,
+            name: "Mouse".to_string(),
+            model: "Rapoo VT7".to_string(),
+        };
+        let kb = dev("bt:kb", DeviceKind::Keyboard, "Teclado");
+
+        let mut state = State::new(vec![kb.clone(), mouse.clone(), headset.clone()]);
+        state.apply(r(headset.id.clone(), Some(15), Discharging));
+        state.apply(r(mouse.id.clone(), Some(93), Discharging));
+        state.apply(r(kb.id.clone(), Some(80), Charging));
+
+        // Hide the headset and keyboard from the taskbar strip.
+        assert!(state.set_hidden(&headset.id, true));
+        assert!(state.set_hidden(&kb.id, true));
+        assert_eq!(state.items().len(), 1);
+
+        // Even while hidden, a reading update for the headset must still reach the panel model.
+        assert!(!state.apply(r(headset.id.clone(), Some(12), Discharging)));
+
+        let model = build_panel_model(
+            &state,
+            Some(true),
+            Some("MCHOSE V9 PRO"),
+            Some(Duration::from_secs(1499)),
+            true,
+            None,
+            SystemView::default(),
+        );
+
+        assert_eq!(model.tiles.len(), 5);
+        assert_eq!(model.tiles[0].sublabel, "Mudo");
+        assert_eq!(model.tiles[1].sublabel, "MCHOSE V9 PRO");
+        assert_eq!(model.tiles[2].sublabel, "24:59");
+        assert_eq!(model.tiles[3].sublabel, "Ligado");
+
+        assert_eq!(model.batteries.len(), 3);
+        assert_eq!(model.batteries[0].kind, DeviceKind::Headset);
+        assert_eq!(model.batteries[0].name, "Fone");
+        assert_eq!(model.batteries[0].percent, Some(12));
+        assert_eq!(model.batteries[0].tone, Tone::Low);
+        assert_eq!(model.batteries[1].kind, DeviceKind::Mouse);
+        assert_eq!(model.batteries[1].percent, Some(93));
+        assert_eq!(model.batteries[2].kind, DeviceKind::Keyboard);
+        assert_eq!(model.batteries[2].percent, Some(80));
+        assert_eq!(model.batteries[2].state_text, "carregando");
+    }
+
+    #[test]
+    fn runtime_panel_open_actions_deactivate_guard_and_shutdown() {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let _com = ComGuard(hr == S_OK || hr == S_FALSE);
+
+        let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None).unwrap() }.0);
+        let test_class = w!("barHubAppPanelTestOwner");
+        unsafe extern "system" fn dummy_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(dummy_proc),
+            hInstance: hinstance,
+            lpszClassName: test_class,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassW(&wc);
+        }
+        let owner = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                test_class,
+                w!("test"),
+                WS_OVERLAPPED,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+            .unwrap()
+        };
+
+        let (_tx, rx) = mpsc::channel();
+        let dir = std::env::temp_dir().join(format!(
+            "barhub-app-panel-test-{}",
+            std::process::id()
+        ));
+        let mut rt = AppRuntime::new(owner, Prefs::default(), rx, dir);
+
+        // Open via toggle.
+        rt.toggle_panel();
+        assert!(rt.panel.is_some());
+        assert_ne!(PANEL_HWND.load(Ordering::Relaxed), 0);
+
+        // Toggle Pomodoro on, then cancel.
+        rt.handle_panel_action(PanelAction::Tile(TileId::Pomodoro));
+        assert!(rt.pomodoro.remaining(Instant::now()).is_some());
+        rt.handle_panel_action(PanelAction::Tile(TileId::Pomodoro));
+        assert!(rt.pomodoro.remaining(Instant::now()).is_none());
+
+        // Toggle Awake on, then verify shutdown_ui clears it.
+        rt.handle_panel_action(PanelAction::Tile(TileId::Awake));
+        assert!(rt.awake.is_on());
+
+        // Closing via deactivation arms the 300 ms guard so an immediate click does not reopen.
+        rt.close_panel(true);
+        assert!(rt.panel.is_none());
+        assert_eq!(PANEL_HWND.load(Ordering::Relaxed), 0);
+        rt.toggle_panel();
+        assert!(
+            rt.panel.is_none(),
+            "toggle within 300 ms of deactivate close must not reopen"
+        );
+
+        // Shutdown clears keep-awake and cleans up cleanly.
+        rt.shutdown_ui();
+        assert!(!rt.awake.is_on());
+
+        unsafe {
+            let _ = DestroyWindow(owner);
+        }
     }
 }
