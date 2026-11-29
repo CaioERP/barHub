@@ -1,0 +1,11 @@
+//! Core library for barHub, shared by binaries and tests.
+
+pub mod app;
+pub mod fallback_tray;
+pub mod logging;
+pub mod model;
+pub mod protocol;
+pub mod readers;
+pub mod single_instance;
+pub mod strip_text;
+pub mod taskbar;

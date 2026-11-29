@@ -1,0 +1,19 @@
+[package]
+name = "barhub"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+log = "0.4"
+hidapi = { version = "2", default-features = false, features = ["windows-native"] }
+windows = { version = "0.62.2", features = [] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
