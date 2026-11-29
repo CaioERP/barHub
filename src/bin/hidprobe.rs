@@ -33,8 +33,76 @@ fn win_get_input_report(path: &std::ffi::CStr, buf: &mut [u8]) -> Option<usize> 
     }
 }
 
+/// Walks a HID report descriptor and returns the standard battery-related usages it declares:
+/// Generic Device Controls 0x06:0x20 (Battery Strength), Power Device page 0x84, Battery System page 0x85.
+fn standard_battery_usages(desc: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut page: u32 = 0;
+    let mut report_id: u32 = 0;
+    let mut i = 0;
+    while i < desc.len() {
+        let b = desc[i];
+        if b == 0xFE {
+            // Long item: skip.
+            let len = *desc.get(i + 1).unwrap_or(&0) as usize;
+            i += 3 + len;
+            continue;
+        }
+        let size = match b & 0x03 { 3 => 4, n => n as usize };
+        let mut v: u32 = 0;
+        for k in 0..size {
+            v |= (*desc.get(i + 1 + k).unwrap_or(&0) as u32) << (8 * k);
+        }
+        match b & 0xFC {
+            0x04 => page = v,       // Usage Page
+            0x84 => report_id = v,  // Report ID
+            0x08 => {
+                // Usage (a 4-byte usage carries its own page in the high word).
+                let (p, u) = if size == 4 { (v >> 16, v & 0xFFFF) } else { (page, v) };
+                if (p == 0x06 && u == 0x20) || p == 0x84 || p == 0x85 {
+                    out.push(format!("page {p:02X} usage {u:02X} (report id {report_id:02X})"));
+                }
+            }
+            _ => {}
+        }
+        i += 1 + size;
+    }
+    out
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--scan") {
+        // Every HID collection on the machine: does its descriptor declare a standard battery usage?
+        let api = HidApi::new().expect("hidapi init");
+        for d in api.device_list() {
+            let tag = format!(
+                "{:04X}:{:04X} {:04X}:{:04X} \"{}\"",
+                d.vendor_id(),
+                d.product_id(),
+                d.usage_page(),
+                d.usage(),
+                d.product_string().unwrap_or("")
+            );
+            let Ok(dev) = api.open_path(d.path()) else {
+                println!("{tag}: open failed");
+                continue;
+            };
+            let mut buf = [0u8; 4096];
+            match dev.get_report_descriptor(&mut buf) {
+                Ok(n) => {
+                    let hits = standard_battery_usages(&buf[..n]);
+                    if hits.is_empty() {
+                        println!("{tag}: no standard battery usage");
+                    } else {
+                        println!("{tag}: BATTERY -> {}", hits.join("; "));
+                    }
+                }
+                Err(e) => println!("{tag}: descriptor error {e}"),
+            }
+        }
+        return;
+    }
     let Some((vid, pid)) = args.get(1).and_then(|s| parse_vid_pid(s)) else {
         eprintln!("usage: hidprobe <vid:pid> [--seconds N] [--query-mchose]");
         std::process::exit(2);
