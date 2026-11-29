@@ -29,6 +29,8 @@ const SYSTEM_PAD_V_96: i32 = 12;
 const SYSTEM_LABEL_H_96: i32 = 16;
 const SYSTEM_LABEL_GAP_96: i32 = 4;
 const SYSTEM_VALUE_H_96: i32 = 20;
+/// Room under the values for the thin usage bars (3 px gap + 4 px bar + 3 px).
+const SYSTEM_BAR_H_96: i32 = 10;
 
 /// Computed pixel rectangles for every region and interactive control in the panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,7 +192,8 @@ pub fn layout(model: &PanelModel, dpi: u32) -> Layout {
     let sys_h = 2 * scale(SYSTEM_PAD_V_96, dpi)
         + scale(SYSTEM_LABEL_H_96, dpi)
         + scale(SYSTEM_LABEL_GAP_96, dpi)
-        + scale(SYSTEM_VALUE_H_96, dpi);
+        + scale(SYSTEM_VALUE_H_96, dpi)
+        + scale(SYSTEM_BAR_H_96, dpi);
     let system = Rect {
         left: 0,
         top: y,

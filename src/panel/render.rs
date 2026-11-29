@@ -5,8 +5,7 @@ use std::ffi::c_void;
 use windows::core::{w, PCWSTR, Result};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
     D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
@@ -71,7 +70,7 @@ pub struct InteractionState {
 /// Created on panel open and dropped on panel close so no Direct2D resources stay resident
 /// while the panel is closed.
 pub struct PanelRenderer {
-    d2d_factory: ID2D1Factory,
+    _d2d_factory: ID2D1Factory,
     _dwrite_factory: IDWriteFactory,
     rt: ID2D1HwndRenderTarget,
     theme: Theme,
@@ -280,7 +279,7 @@ impl PanelRenderer {
         )?;
 
         Ok(Self {
-            d2d_factory,
+            _d2d_factory: d2d_factory,
             _dwrite_factory: dwrite_factory,
             rt,
             theme,
@@ -920,28 +919,26 @@ impl PanelRenderer {
             .cpu
             .map(|v| format!("{v}%"))
             .unwrap_or_else(|| "—".to_string());
-        let spark_w = 44.0;
-        let spark_h = 16.0;
-        let spark_top = value_top + ((value_bottom - value_top) - spark_h) * 0.5;
+        // Thin usage bar under each value, in the battery-bar style (fits in the bottom padding).
+        let bar_top = value_bottom + 3.0;
+        let bar_h = 4.0;
         self.draw_text(
             &cpu_val,
             &self.fmt_sys_value,
             D2D_RECT_F {
                 left: col0_left,
                 top: value_top,
-                right: (col0_right - spark_w - 4.0).max(col0_left + 1.0),
+                right: col0_right,
                 bottom: value_bottom,
             },
             &primary_brush,
         );
-        self.draw_sparkline(
-            &model.system.cpu_hist,
-            D2D_RECT_F {
-                left: col0_right - spark_w,
-                top: spark_top,
-                right: col0_right,
-                bottom: spark_top + spark_h,
-            },
+        self.draw_usage_bar(
+            model.system.cpu.map(|v| v as f32 / 100.0),
+            col0_left,
+            col0_right,
+            bar_top,
+            bar_h,
             palette,
         )?;
 
@@ -973,6 +970,9 @@ impl PanelRenderer {
             },
             &primary_brush,
         );
+        let mem_frac = (model.system.mem_total_gb > 0.0)
+            .then(|| model.system.mem_used_gb / model.system.mem_total_gb);
+        self.draw_usage_bar(mem_frac, col1_left, col1_right, bar_top, bar_h, palette)?;
 
         // GPU column.
         self.draw_text(
@@ -997,104 +997,59 @@ impl PanelRenderer {
             D2D_RECT_F {
                 left: col2_left,
                 top: value_top,
-                right: (col2_right - spark_w - 4.0).max(col2_left + 1.0),
+                right: col2_right,
                 bottom: value_bottom,
             },
             &primary_brush,
         );
-        self.draw_sparkline(
-            &model.system.gpu_hist,
-            D2D_RECT_F {
-                left: col2_right - spark_w,
-                top: spark_top,
-                right: col2_right,
-                bottom: spark_top + spark_h,
-            },
+        self.draw_usage_bar(
+            model.system.gpu.map(|v| v as f32 / 100.0),
+            col2_left,
+            col2_right,
+            bar_top,
+            bar_h,
             palette,
         )?;
 
         Ok(())
     }
 
-    fn draw_sparkline(&self, history: &[u8], rect: D2D_RECT_F, palette: &Palette) -> Result<()> {
-        let baseline_brush = self.brush(palette.bar_track)?;
-        let line_brush = self.brush(palette.accent)?;
-        let fill_brush = self.brush(scale_alpha(palette.accent, 0.20))?;
-
-        let w = (rect.right - rect.left).max(1.0);
-        let h = (rect.bottom - rect.top).max(1.0);
-        let usable_h = (h - 2.0).max(1.0);
-
-        // Subtle baseline.
+    /// Draws a rounded track with an accent fill proportional to `frac` (0..=1); `None` = empty track.
+    fn draw_usage_bar(
+        &self,
+        frac: Option<f32>,
+        left: f32,
+        right: f32,
+        top: f32,
+        height: f32,
+        palette: &Palette,
+    ) -> Result<()> {
+        let radius = height * 0.5;
+        let track_brush = self.brush(palette.bar_track)?;
+        let track = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F { left, top, right, bottom: top + height },
+            radiusX: radius,
+            radiusY: radius,
+        };
         unsafe {
-            self.rt.DrawLine(
-                pt2!(rect.left, rect.bottom - 0.5),
-                pt2!(rect.right, rect.bottom - 0.5),
-                &baseline_brush,
-                1.0,
-                None,
-            );
+            self.rt.FillRoundedRectangle(&track, &track_brush);
         }
-
-        if history.is_empty() {
-            return Ok(());
-        }
-
-        if history.len() == 1 {
-            let y = rect.bottom - 1.0 - (history[0].min(100) as f32 / 100.0) * usable_h;
-            unsafe {
-                self.rt.DrawLine(
-                    pt2!(rect.left, y),
-                    pt2!(rect.right, y),
-                    &line_brush,
-                    1.5,
-                    None,
-                );
+        if let Some(frac) = frac {
+            let frac = frac.clamp(0.0, 1.0);
+            let width = right - left;
+            let fill_w = if frac > 0.0 { (width * frac).max(height) } else { 0.0 };
+            if fill_w > 0.0 {
+                let fill_brush = self.brush(palette.accent)?;
+                let fill = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left, top, right: left + fill_w.min(width), bottom: top + height },
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                unsafe {
+                    self.rt.FillRoundedRectangle(&fill, &fill_brush);
+                }
             }
-            return Ok(());
         }
-
-        let step = w / (history.len() - 1) as f32;
-        let points: Vec<_> = history
-            .iter()
-            .enumerate()
-            .map(|(i, &val)| {
-                let x = rect.left + i as f32 * step;
-                let y = rect.bottom - 1.0 - (val.min(100) as f32 / 100.0) * usable_h;
-                pt2!(x, y)
-            })
-            .collect();
-
-        // Translucent area under the sparkline.
-        let fill_geo = unsafe { self.d2d_factory.CreatePathGeometry()? };
-        let sink = unsafe { fill_geo.Open()? };
-        unsafe {
-            sink.BeginFigure(
-                pt2!(points[0].X, rect.bottom - 1.0),
-                D2D1_FIGURE_BEGIN_FILLED,
-            );
-            for pt in &points {
-                sink.AddLine(*pt);
-            }
-            sink.AddLine(pt2!(points[points.len() - 1].X, rect.bottom - 1.0));
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            sink.Close()?;
-            self.rt.FillGeometry(&fill_geo, &fill_brush, None);
-        }
-
-        // Crisp 1.5 DIP sparkline stroke.
-        let line_geo = unsafe { self.d2d_factory.CreatePathGeometry()? };
-        let sink = unsafe { line_geo.Open()? };
-        unsafe {
-            sink.BeginFigure(points[0], D2D1_FIGURE_BEGIN_HOLLOW);
-            for pt in &points[1..] {
-                sink.AddLine(*pt);
-            }
-            sink.EndFigure(D2D1_FIGURE_END_OPEN);
-            sink.Close()?;
-            self.rt.DrawGeometry(&line_geo, &line_brush, 1.5, None);
-        }
-
         Ok(())
     }
 
