@@ -94,4 +94,13 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn real_frame_vt7_100_discharging() {
+        // Captured 2026-11-28 from the owner's VT7 receiver (FF00:0002, 19-byte input report, pushed every ~3 s).
+        assert_eq!(
+            decode(&hex("07 10 01 20 03 20 03 01 64 00 03 81 00 13 46 01 00 05 B4")),
+            Some((Some(100), Discharging))
+        );
+    }
 }

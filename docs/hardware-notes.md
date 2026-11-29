@@ -46,7 +46,21 @@ Collections, all on interface 0:
 - No unsolicited frames were seen in 20 s, so the reader must poll.
 - Reading `FF22:0001` with a 128-byte buffer fails with Windows error 1784, an invalid buffer for that collection. It is not needed.
 
-## Rapoo mouse: 24AE:1413 (still open)
+## Rapoo VT7 mouse: 24AE:1413
+
+**Resolved 2026-11-28.**
+- The receiver pushes a 19-byte input report on `FF00:0002` about every 3 s: `07 10 01 20 03 20 03 01 64 00 03 81 00 13 46 01 00 05 B4`.
+  - Byte 7 is the state (`01` = discharging).
+  - Byte 8 is the percent (`0x64` = 100 %).
+  - The last byte jitters (B4–BA), probably a voltage or RSSI reading. Bytes 3–6 look like the DPI (`0x0320` = 800).
+- The existing passive decoder reads it correctly, so no write is needed.
+- Frames kept coming after Rapoo's A Hub app was closed. The silence during the first probes was most likely the mouse asleep while idle.
+  - Consequence: during sleep the reader keeps the last value and does not report `Disconnected`.
+  - Still to confirm: frames resume after a receiver replug without A Hub ever being opened.
+- `HidD_GetInputReport` on `FF00:0002` returns a generic `02 01 07 01 01 00 13 …`, not battery data, so it is not useful.
+- A Hub ships `RapooDevice.dll`, which exports `BaseDevice::getElectricity()` and `inWorkMode()`. It was not needed.
+
+Earlier investigation, kept for reference:
 
 Collections:
 
